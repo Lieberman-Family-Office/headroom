@@ -1,11 +1,11 @@
-source_commit=c86fb922e8e8419a3c1bd19c68c9a1a7444c06dc
+source_commit=7f69caefd36dbbd846df836324df14b733daf6f0
 upstream_commit=c2fbb4eed0c47973f8baaa88e45be0e51e38e2e2
 upstream_describe=v0.36.5-10-gc2fbb4ee
 distribution=headroom-ai
 version=0.36.5+lf2
 wheel=headroom_ai-0.36.5+lf2-cp310-abi3-macosx_11_0_arm64.whl
-sha256=e964d0290c6516729f701041771489c0ba513086d8e5fbb68f033cbd73da048a
+sha256=ed30272f2d73ceb5cd98836c9b08551be0b51362b872a8d0388e5d47b89792bd
 platform=macOS 11.0+ ARM64, cp310-abi3
 python=CPython 3.12.13
-tests=restart/version/correlation 50 passed; wheel metadata/runtime/CLI passed
+tests=restart/version/correlation 318 passed; wheel metadata/native/runtime/CLI passed
 artifact_location=external and untracked

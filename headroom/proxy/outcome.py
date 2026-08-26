@@ -382,8 +382,9 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
       4. structured PERF log line — consumed by ``headroom perf``
 
     A failure outcome (``status_code >= 500``, e.g. a 529 surfaced after retry
-    exhaustion) short-circuits before effects 1-4: it records a failed request
-    and returns, so an upstream failure cannot feed the success stats.
+    exhaustion) records exactly one failed-request metric and one optional
+    failure ``RequestLog``. It then returns before savings, cost, successful-
+    request metrics, and the structured PERF success line.
 
     Takes the handler as a free argument rather than ``self`` so this
     function is callable from:
@@ -476,12 +477,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             )
         )
 
-    # Upstream failure (>= 500, e.g. a 529 Overloaded surfaced after retry
-    # exhaustion) must not feed the savings/cost/log success stats; that would
-    # let a failed request inflate the save-rate. Record it as failed and stop,
-    # mirroring the pre-passthrough behaviour where an exhausted 5xx raised and
-    # was counted via record_failed. 4xx stay on the normal funnel: they are
-    # client errors the proxy still served.
+    # A 5xx records exactly one failure metric and an optional failure
+    # RequestLog, then stops before savings, cost, successful-request metrics,
+    # and the structured PERF success line. 4xx stay on the normal funnel:
+    # they are client errors the proxy still served.
     if outcome.status_code >= 500:
         await handler.metrics.record_failed(provider=outcome.provider)
         log_request([])

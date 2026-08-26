@@ -1,0 +1,11 @@
+source_commit=5f220143f583427c49f81e80f5a4aa6f6f116b67
+upstream_commit=c2fbb4eed0c47973f8baaa88e45be0e51e38e2e2
+upstream_describe=v0.36.5-10-gc2fbb4ee
+distribution=headroom-ai
+version=0.36.5+lf3
+wheel=headroom_ai-0.36.5+lf3-cp310-abi3-macosx_11_0_arm64.whl
+sha256=27fbf825a8c9a39b08e36ea63dd2f5ee1c2f659553a25a864eb5ce47215d0737
+platform=macOS 11.0+ ARM64, cp310-abi3
+python=CPython 3.14.5
+tests=version/release/correlation 107 passed; npm locks, Ruff, changed-file mypy, wheel build passed
+artifact_location=external and untracked

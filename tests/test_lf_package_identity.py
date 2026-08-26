@@ -1,64 +1,91 @@
-"""Fork package identity contract."""
+"""Installed-wheel proof for the LF package identity."""
 
 from __future__ import annotations
 
-import ast
+import hashlib
+import os
 import subprocess
-import sys
 import zipfile
+from email.parser import BytesParser
+from email.policy import default
 from pathlib import Path
 
-import tomllib
+import pytest
 from packaging.utils import canonicalize_name
 
-ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_NAME = "headroom-ai"
 EXPECTED_VERSION = "0.36.5+lf1"
 
 
-def _project() -> dict[str, object]:
-    with (ROOT / "pyproject.toml").open("rb") as file:
-        return tomllib.load(file)["project"]
+def _wheel_path() -> Path:
+    value = os.environ.get("LF_HEADROOM_WHEEL")
+    if not value:
+        pytest.fail("LF_HEADROOM_WHEEL must name the built wheel")
+    wheel = Path(value)
+    assert wheel.is_file(), wheel
+    return wheel
 
 
-def test_lf_package_identity_is_consistent(tmp_path: Path) -> None:
-    project = _project()
-    assert project["name"] == EXPECTED_NAME
-    assert project["version"] == EXPECTED_VERSION
+def _clean_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("HEADROOM_VERSION", None)
+    env.pop("HEADROOM_PACKAGE_VERSION", None)
+    env.pop("HEADROOM_BUILD_VERSION", None)
+    return env
 
-    runtime = subprocess.run(
-        [sys.executable, "-c", "from headroom._version import get_version; print(get_version())"],
-        cwd=ROOT,
-        env={"HEADROOM_VERSION": EXPECTED_VERSION},
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert runtime.stdout.strip() == EXPECTED_VERSION
 
-    cli_tree = ast.parse((ROOT / "headroom" / "cli" / "main.py").read_text())
-    version_option = next(
-        decorator
-        for node in cli_tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "main"
-        for decorator in node.decorator_list
-        if isinstance(decorator, ast.Call)
-        and isinstance(decorator.func, ast.Attribute)
-        and decorator.func.attr == "version_option"
-    )
-    assert isinstance(version_option.args[0], ast.Call)
-    assert isinstance(version_option.args[0].func, ast.Name)
-    assert version_option.args[0].func.id == "get_version"
-
-    wheel = tmp_path / "headroom_ai-0.36.5+lf1-py3-none-any.whl"
-    dist_info = "headroom_ai-0.36.5+lf1.dist-info"
-    with zipfile.ZipFile(wheel, "w") as archive:
-        archive.writestr(
-            f"{dist_info}/METADATA",
-            f"Metadata-Version: 2.4\nName: {project['name']}\nVersion: {project['version']}\n",
-        )
+def test_built_wheel_has_lf_identity_and_installs(tmp_path: Path) -> None:
+    wheel = _wheel_path()
+    assert wheel.name.startswith("headroom_ai-0.36.5+lf1-")
+    assert hashlib.sha256(wheel.read_bytes()).hexdigest()
 
     with zipfile.ZipFile(wheel) as archive:
-        metadata = archive.read(f"{dist_info}/METADATA").decode()
-    assert canonicalize_name(str(project["name"])) == "headroom-ai"
-    assert f"Version: {EXPECTED_VERSION}\n" in metadata
+        names = archive.namelist()
+        metadata_name = next(name for name in names if name.endswith(".dist-info/METADATA"))
+        metadata = BytesParser(policy=default).parsebytes(archive.read(metadata_name))
+        assert canonicalize_name(metadata["Name"]) == EXPECTED_NAME
+        assert metadata["Version"] == EXPECTED_VERSION
+        assert "headroom/_version.py" in names
+        assert any(name.startswith("headroom/_core.") for name in names)
+
+    venv = tmp_path / "venv"
+    subprocess.run(["uv", "venv", "--python", "3.12", str(venv)], check=True)
+    python = venv / "bin" / "python"
+    subprocess.run(
+        ["uv", "pip", "install", "--python", str(python), str(wheel)],
+        check=True,
+        env=_clean_env(),
+    )
+
+    probe = subprocess.run(
+        [
+            str(python),
+            "-c",
+            (
+                "import importlib.metadata; "
+                "from headroom._version import get_version; "
+                "print(importlib.metadata.version('headroom-ai')); "
+                "print(get_version())"
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=_clean_env(),
+        cwd=tmp_path,
+    )
+    assert probe.stdout.splitlines() == [EXPECTED_VERSION, EXPECTED_VERSION]
+
+    for command in (
+        [str(venv / "bin" / "headroom"), "--version"],
+        [str(python), "-m", "headroom.cli.main", "--version"],
+    ):
+        cli = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=_clean_env(),
+            cwd=tmp_path,
+        )
+        assert cli.stdout.strip() == f"headroom, version {EXPECTED_VERSION}"

@@ -321,6 +321,24 @@ async def test_funnel_skips_cost_tracker_when_absent() -> None:
 
 
 @pytest.mark.asyncio
+async def test_funnel_logs_503_correlation_and_counts_one_failure() -> None:
+    correlation_id = "hrc_0123456789abcdef0123456789abcdef"
+    h = _FunnelHarness()
+    h.metrics.record_failed = AsyncMock()
+
+    await h._record_request_outcome(
+        _outcome(status_code=503, correlation_id=correlation_id, provider="compress")
+    )
+
+    h.metrics.record_failed.assert_awaited_once_with(provider="compress")
+    h.metrics.record_request.assert_not_awaited()
+    h.cost_tracker.record_tokens.assert_not_called()
+    assert len(h.logger.logs) == 1
+    assert h.logger.logs[0].request_id == "req-1"
+    assert h.logger.logs[0].correlation_id == correlation_id
+
+
+@pytest.mark.asyncio
 async def test_funnel_logs_correlation_without_adding_it_to_perf_line() -> None:
     correlation_id = "hrc_0123456789abcdef0123456789abcdef"
     h = _FunnelHarness()

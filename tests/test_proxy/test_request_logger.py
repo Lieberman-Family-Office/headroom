@@ -44,6 +44,29 @@ def test_get_recent_omits_correlation_until_stats_exposure() -> None:
     assert "correlation_id" not in logger.get_recent(1)[0]
 
 
+def test_disk_log_omits_correlation_but_memory_retains_it(tmp_path) -> None:
+    import json
+
+    correlation_id = "hrc_0123456789abcdef0123456789abcdef"
+    log_file = tmp_path / "requests.jsonl"
+    logger = RequestLogger(log_file=str(log_file), log_full_messages=True)
+    entry = _entry(
+        correlation_id=correlation_id,
+        request_messages=[{"role": "user", "content": "request"}],
+        compressed_messages=[{"role": "user", "content": "compressed"}],
+        response_content="response",
+    )
+
+    logger.log(entry)
+
+    disk_text = log_file.read_text()
+    disk_entry = json.loads(disk_text)
+    assert correlation_id not in disk_text
+    assert "correlation_id" not in disk_entry
+    assert entry.correlation_id == correlation_id
+    assert logger.get_recent_with_messages(1)[0]["correlation_id"] == correlation_id
+
+
 def test_get_recent_strips_compressed_messages_alongside_request_and_response():
     logger = RequestLogger(log_file=None, log_full_messages=True)
     logger.log(

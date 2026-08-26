@@ -84,6 +84,135 @@ class TestCompressEndpointValidation:
         assert data["error"]["type"] == "invalid_request"
 
 
+class TestCompressEndpointCorrelation:
+    """Validate the optional 9router correlation header at the route boundary."""
+
+    CORRELATION_ID = "hrc_0123456789abcdef0123456789abcdef"
+    BODY = {
+        "messages": [{"role": "user", "content": "body sentinel"}],
+        "model": "gpt-4",
+        "tools": [{"type": "function", "function": {"name": "tool_sentinel"}}],
+    }
+
+    def test_absent_preserves_existing_response(self, client):
+        response = client.post("/v1/compress", json={"messages": [], "model": "gpt-4"})
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "messages": [],
+            "tokens_before": 0,
+            "tokens_after": 0,
+            "tokens_saved": 0,
+            "compression_ratio": 1.0,
+            "transforms_applied": [],
+            "ccr_hashes": [],
+        }
+
+    def test_valid_reaches_handler_without_propagating_value(self, client, monkeypatch):
+        proxy = client.app.state.proxy
+        result = SimpleNamespace(
+            messages=self.BODY["messages"],
+            tokens_before=4,
+            tokens_after=4,
+            transforms_applied=[],
+            transforms_summary={},
+            markers_inserted=[],
+        )
+        transform = AsyncMock(return_value=result)
+        record_outcome = AsyncMock()
+        monkeypatch.setattr(proxy, "_run_compression_in_executor", transform)
+        monkeypatch.setattr(proxy, "_record_request_outcome", record_outcome)
+
+        response = client.post(
+            "/v1/compress",
+            json=self.BODY,
+            headers={"X-9Router-Correlation-ID": self.CORRELATION_ID},
+        )
+
+        assert response.status_code == 200
+        transform.assert_awaited_once()
+        outcome = record_outcome.await_args.args[0]
+        assert outcome.correlation_id == self.CORRELATION_ID
+        assert outcome.request_id != self.CORRELATION_ID
+        serialized = json.dumps(response.json())
+        assert self.CORRELATION_ID not in json.dumps(self.BODY)
+        assert self.CORRELATION_ID not in serialized
+        assert self.CORRELATION_ID not in json.dumps(self.BODY["messages"])
+        assert self.CORRELATION_ID not in json.dumps(self.BODY["tools"])
+
+    def test_absent_correlation_stays_none_in_success_outcome(self, client, monkeypatch):
+        proxy = client.app.state.proxy
+        result = SimpleNamespace(
+            messages=[{"role": "user", "content": "compressed"}],
+            tokens_before=2,
+            tokens_after=1,
+            transforms_applied=[],
+            transforms_summary={},
+            markers_inserted=[],
+        )
+        record_outcome = AsyncMock()
+        monkeypatch.setattr(proxy, "_run_compression_in_executor", AsyncMock(return_value=result))
+        monkeypatch.setattr(proxy, "_record_request_outcome", record_outcome)
+
+        response = client.post(
+            "/v1/compress",
+            json={"messages": [{"role": "user", "content": "input"}], "model": "gpt-4"},
+        )
+
+        assert response.status_code == 200
+        assert record_outcome.await_args.args[0].correlation_id is None
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            [("X-9Router-Correlation-ID", "")],
+            [
+                ("X-9Router-Correlation-ID", CORRELATION_ID),
+                ("X-9Router-Correlation-ID", CORRELATION_ID),
+            ],
+            [("X-9Router-Correlation-ID", f"{CORRELATION_ID},{CORRELATION_ID}")],
+            [("X-9Router-Correlation-ID", "hrc_0123456789ABCDEF0123456789ABCDEF")],
+            [("X-9Router-Correlation-ID", "hrc_0123456789abcdef0123456789abcde")],
+            [("X-9Router-Correlation-ID", "hrc_0123456789abcdef0123456789abcdef0")],
+            [(b"X-9Router-Correlation-ID", b"hrc_0123456789abcdef0123456789abc\xff")],
+            [("X-9Router-Correlation-ID", "not-a-correlation-id")],
+        ],
+        ids=[
+            "empty",
+            "duplicate-raw-headers",
+            "comma-joined",
+            "uppercase",
+            "short",
+            "long",
+            "non-ascii",
+            "malformed",
+        ],
+    )
+    def test_invalid_returns_400_before_transformation(self, client, monkeypatch, headers):
+        transform = AsyncMock(side_effect=AssertionError("transformation must not run"))
+        monkeypatch.setattr(client.app.state.proxy, "_run_compression_in_executor", transform)
+
+        response = client.post("/v1/compress", json=self.BODY, headers=headers)
+
+        assert response.status_code == 400
+        assert response.json()["error"]["type"] == "invalid_request"
+        transform.assert_not_awaited()
+
+    def test_validator_returns_valid_value_for_internal_use(self):
+        from starlette.requests import Request
+
+        from headroom.proxy.handlers.openai import _validated_9router_correlation_id
+
+        request = Request(
+            {
+                "type": "http",
+                "headers": [(b"x-9router-correlation-id", self.CORRELATION_ID.encode("ascii"))],
+            }
+        )
+
+        assert _validated_9router_correlation_id(request) == self.CORRELATION_ID
+
+
 class TestCompressEndpointBasic:
     """Test basic compress endpoint behavior."""
 
@@ -386,6 +515,32 @@ class TestCompressEndpointCompression:
         }
         record_failed.assert_awaited_once_with(provider="compress")
 
+    def test_compression_error_outcome_carries_correlation(self, client, monkeypatch):
+        proxy = client.app.state.proxy
+        record_outcome = AsyncMock()
+        monkeypatch.setattr(
+            proxy,
+            "_run_compression_in_executor",
+            AsyncMock(side_effect=RuntimeError("compression broke")),
+        )
+        monkeypatch.setattr(proxy, "_record_request_outcome", record_outcome)
+
+        response = client.post(
+            "/v1/compress",
+            json={
+                "messages": [{"role": "user", "content": "compress me"}],
+                "model": "gpt-4",
+            },
+            headers={"X-9Router-Correlation-ID": TestCompressEndpointCorrelation.CORRELATION_ID},
+        )
+
+        assert response.status_code == 503
+        record_outcome.assert_awaited_once()
+        outcome = record_outcome.await_args.args[0]
+        assert outcome.status_code == 503
+        assert outcome.correlation_id == TestCompressEndpointCorrelation.CORRELATION_ID
+        assert outcome.request_id != outcome.correlation_id
+
     def test_compression_timeout_records_fail_open_outcome(self, client, monkeypatch):
         """A timeout should count as a zero-savings completed request."""
         proxy = client.app.state.proxy
@@ -404,6 +559,7 @@ class TestCompressEndpointCompression:
         response = client.post(
             "/v1/compress",
             json={"messages": messages, "model": "gpt-4"},
+            headers={"X-9Router-Correlation-ID": TestCompressEndpointCorrelation.CORRELATION_ID},
         )
 
         assert response.status_code == 200
@@ -417,6 +573,8 @@ class TestCompressEndpointCompression:
         assert outcome.original_tokens == 0
         assert outcome.optimized_tokens == 0
         assert outcome.tokens_saved == 0
+        assert outcome.correlation_id == TestCompressEndpointCorrelation.CORRELATION_ID
+        assert outcome.request_id != outcome.correlation_id
 
 
 class TestCompressEndpointLossyInlineMode:

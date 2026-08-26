@@ -75,6 +75,15 @@ class TestVersionDrift:
         assert "drift" in result.summary
         assert "restart" in (result.hint or "")
 
+    def test_local_release_match_passes(self):
+        result = check_version_drift({"version": "0.36.5+lf1"}, "0.36.5+lf1")
+        assert result.status == PASS
+        assert "source/non-release" not in result.summary
+
+    @pytest.mark.parametrize("running", ["0.36.5", "0.36.5+lf2", "0.36.4+lf1"])
+    def test_local_release_mismatch_warns(self, running):
+        assert check_version_drift({"version": running}, "0.36.5+lf1").status == WARN
+
     def test_proxy_down_skips(self):
         assert check_version_drift(None, "0.26.0").status == SKIP
 
@@ -88,7 +97,6 @@ class TestVersionDrift:
             ("source-build+g6266a1d774b5", "0.26.0"),
             ("source-build+sha.abcdef123456", "0.26.0"),
             ("6266a1d", "0.26.0"),
-            ("0.26.0+gabcdef0", "0.26.0"),
             ("0.26.0", "source-build+sha.abcdef123456"),
         ],
     )

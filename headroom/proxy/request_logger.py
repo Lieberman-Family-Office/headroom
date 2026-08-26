@@ -97,6 +97,7 @@ class RequestLogger:
         self.log_full_messages = log_full_messages
         # Use deque with maxlen for automatic FIFO eviction
         self._logs: deque[RequestLog] = deque(maxlen=self.MAX_LOG_ENTRIES)
+        self._lock = Lock()
 
         if self.log_file:
             try:
@@ -108,6 +109,38 @@ class RequestLogger:
                     e,
                 )
                 self.log_file = None
+
+    def _ordinary_log_dict(self, entry: RequestLog) -> dict[str, Any]:
+        log_dict = {
+            "request_id": entry.request_id,
+            "timestamp": entry.timestamp,
+            "provider": entry.provider,
+            "model": entry.model,
+            "input_tokens_original": entry.input_tokens_original,
+            "input_tokens_optimized": entry.input_tokens_optimized,
+            "output_tokens": entry.output_tokens,
+            "tokens_saved": entry.tokens_saved,
+            "savings_percent": entry.savings_percent,
+            "optimization_latency_ms": entry.optimization_latency_ms,
+            "total_latency_ms": entry.total_latency_ms,
+            "tags": entry.tags,
+            "cache_hit": entry.cache_hit,
+            "transforms_applied": entry.transforms_applied,
+            "savings_breakdown": entry.savings_breakdown,
+            "cache_read_tokens": entry.cache_read_tokens,
+            "cache_write_tokens": entry.cache_write_tokens,
+            "uncached_input_tokens": entry.uncached_input_tokens,
+            "waste_signals": entry.waste_signals,
+            "error": entry.error,
+            "turn_id": entry.turn_id,
+        }
+        if self.log_full_messages:
+            log_dict.update(
+                request_messages=entry.request_messages,
+                compressed_messages=entry.compressed_messages,
+                response_content=entry.response_content,
+            )
+        return log_dict
 
     def log(self, entry: RequestLog):
         """Log a request. Oldest entries are automatically removed when limit reached.
@@ -129,36 +162,70 @@ class RequestLogger:
         if entry.response_content is not None:
             entry.response_content = redact_image_base64(entry.response_content)
 
-        self._logs.append(entry)
+        with self._lock:
+            self._logs.append(entry)
 
         if self.log_file:
             try:
                 with open(self.log_file, "a") as f:
-                    log_dict = asdict(entry)
-                    if not self.log_full_messages:
-                        log_dict.pop("request_messages", None)
-                        log_dict.pop("compressed_messages", None)
-                        log_dict.pop("response_content", None)
-                    f.write(json.dumps(log_dict) + "\n")
+                    f.write(json.dumps(self._ordinary_log_dict(entry)) + "\n")
             except OSError:
                 pass  # Graceful degradation: memory-only logging continues
 
     def get_recent(self, n: int = 100) -> list[dict]:
         """Get recent log entries (without request/compressed messages and response_content)."""
-        # Convert deque to list for slicing (deque doesn't support slicing)
-        entries = list(self._logs)[-n:]
+        with self._lock:
+            entries = list(self._logs)[-n:]
         return [
             {
                 k: v
                 for k, v in asdict(e).items()
-                if k not in ("request_messages", "compressed_messages", "response_content")
+                if k
+                not in (
+                    "correlation_id",
+                    "request_messages",
+                    "compressed_messages",
+                    "response_content",
+                )
             }
             for e in entries
         ]
 
+    def get_recent_for_stats(self, n: int = 100) -> list[dict[str, Any]]:
+        """Return one atomic snapshot with correlation joined by request id."""
+        with self._lock:
+            entries = list(self._logs)[-n:]
+        rows = [
+            {
+                key: value
+                for key, value in asdict(entry).items()
+                if key
+                not in (
+                    "correlation_id",
+                    "request_messages",
+                    "compressed_messages",
+                    "response_content",
+                )
+            }
+            for entry in entries
+        ]
+        correlations = {entry.request_id: entry.correlation_id for entry in entries}
+        return [
+            {
+                **row,
+                **(
+                    {"correlation_id": correlations[row["request_id"]]}
+                    if correlations.get(row["request_id"]) is not None
+                    else {}
+                ),
+            }
+            for row in rows
+        ]
+
     def get_recent_with_messages(self, n: int = 20) -> list[dict]:
         """Get recent log entries including full request/response messages."""
-        entries = list(self._logs)[-n:]
+        with self._lock:
+            entries = list(self._logs)[-n:]
         return [asdict(e) for e in entries]
 
     def stats(self) -> dict:

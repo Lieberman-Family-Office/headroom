@@ -88,6 +88,7 @@ class RequestOutcome:
     output_tokens: int
     tokens_saved: int
     attempted_input_tokens: int
+    correlation_id: str | None = None
     # Optional correlation id for the human-readable PERF line. Most requests
     # use ``request_id`` for both storage identity and log correlation. A
     # long-lived WebSocket session is different: each emitted feed row needs a
@@ -381,8 +382,9 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
       4. structured PERF log line — consumed by ``headroom perf``
 
     A failure outcome (``status_code >= 500``, e.g. a 529 surfaced after retry
-    exhaustion) short-circuits before effects 1-4: it records a failed request
-    and returns, so an upstream failure cannot feed the success stats.
+    exhaustion) records exactly one failed-request metric and one optional
+    failure ``RequestLog``. It then returns before savings, cost, successful-
+    request metrics, and the structured PERF success line.
 
     Takes the handler as a free argument rather than ``self`` so this
     function is callable from:
@@ -436,14 +438,52 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     #    beacon must never add latency to, or take down, the request path.
     record_outcome(outcome)
 
-    # Upstream failure (>= 500, e.g. a 529 Overloaded surfaced after retry
-    # exhaustion) must not feed the savings/cost/log success stats; that would
-    # let a failed request inflate the save-rate. Record it as failed and stop,
-    # mirroring the pre-passthrough behaviour where an exhausted 5xx raised and
-    # was counted via record_failed. 4xx stay on the normal funnel: they are
-    # client errors the proxy still served.
+    project = outcome.project or get_current_project()
+
+    def log_request(savings_breakdown: list[dict[str, Any]]) -> None:
+        request_logger = getattr(handler, "logger", None)
+        if request_logger is None:
+            return
+        log_tags = public_tags(outcome.tags)
+        if outcome.client:
+            log_tags["client"] = outcome.client
+        if project:
+            log_tags["project"] = project
+        request_logger.log(
+            RequestLog(
+                request_id=outcome.request_id,
+                correlation_id=outcome.correlation_id,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                provider=outcome.provider,
+                model=outcome.model,
+                input_tokens_original=outcome.original_tokens,
+                input_tokens_optimized=outcome.optimized_tokens,
+                output_tokens=outcome.output_tokens,
+                tokens_saved=outcome.tokens_saved,
+                savings_percent=outcome.savings_pct,
+                optimization_latency_ms=outcome.overhead_ms,
+                total_latency_ms=outcome.total_latency_ms,
+                tags=log_tags,
+                cache_hit=outcome.cache_hit,
+                cache_read_tokens=outcome.cache_read_tokens,
+                cache_write_tokens=outcome.cache_write_tokens,
+                uncached_input_tokens=outcome.uncached_input_tokens,
+                transforms_applied=list(outcome.transforms_applied),
+                savings_breakdown=savings_breakdown,
+                waste_signals=outcome.waste_signals,
+                request_messages=outcome.request_messages,
+                compressed_messages=outcome.compressed_messages,
+                turn_id=outcome.turn_id,
+            )
+        )
+
+    # A 5xx records exactly one failure metric and an optional failure
+    # RequestLog, then stops before savings, cost, successful-request metrics,
+    # and the structured PERF success line. 4xx stay on the normal funnel:
+    # they are client errors the proxy still served.
     if outcome.status_code >= 500:
         await handler.metrics.record_failed(provider=outcome.provider)
+        log_request([])
         return
 
     # Output-shaping savings ledger (counterfactual estimator). The shaper
@@ -470,9 +510,8 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         except Exception:  # pragma: no cover - defensive
             pass
 
-    # Project attribution: explicit outcome field wins, else the value the
-    # HTTP middleware / WS accept captured from ``X-Headroom-Project``.
-    project = outcome.project or get_current_project()
+    # Project attribution was resolved before the 5xx branch so failure logs
+    # and successful logs use the same project value.
 
     # Tool-schema savings (deferral + turn-hook tool shrink) live in per-request
     # tags and never move tok_before/after; aggregate them into Metrics so the
@@ -551,47 +590,8 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             tool_schema_saved=tool_search_saved,
         )
 
-    # 3. Per-request log (optional). The ``client`` outcome field is
-    #    copied into ``tags["client"]`` so the dashboard's existing
-    #    tag-based filtering surfaces per-harness slicing for free —
-    #    no new RequestLog column needed. The original ``outcome.tags``
-    #    dict is not mutated (frozen dataclass + defensive copy).
-    request_logger = getattr(handler, "logger", None)
-    if request_logger is not None:
-        log_tags = public_tags(outcome.tags)
-        if outcome.client:
-            log_tags["client"] = outcome.client
-        if project:
-            log_tags["project"] = project
-        request_logger.log(
-            RequestLog(
-                request_id=outcome.request_id,
-                # Request logs are consumed by browsers in arbitrary time zones.
-                # Include the UTC offset so relative-age calculations represent
-                # the same instant regardless of where the proxy runs.
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                provider=outcome.provider,
-                model=outcome.model,
-                input_tokens_original=outcome.original_tokens,
-                input_tokens_optimized=outcome.optimized_tokens,
-                output_tokens=outcome.output_tokens,
-                tokens_saved=outcome.tokens_saved,
-                savings_percent=outcome.savings_pct,
-                optimization_latency_ms=outcome.overhead_ms,
-                total_latency_ms=outcome.total_latency_ms,
-                tags=log_tags,
-                cache_hit=outcome.cache_hit,
-                cache_read_tokens=outcome.cache_read_tokens,
-                cache_write_tokens=outcome.cache_write_tokens,
-                uncached_input_tokens=outcome.uncached_input_tokens,
-                transforms_applied=list(outcome.transforms_applied),
-                savings_breakdown=savings_breakdown,
-                waste_signals=outcome.waste_signals,
-                request_messages=outcome.request_messages,
-                compressed_messages=outcome.compressed_messages,
-                turn_id=outcome.turn_id,
-            )
-        )
+    # 3. Per-request log (optional).
+    log_request(savings_breakdown)
 
     # 4. Structured PERF log line. ``client=X`` is appended only when
     #    a harness was identified — keeps the unidentified-traffic

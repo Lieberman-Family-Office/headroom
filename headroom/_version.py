@@ -10,7 +10,10 @@ from pathlib import Path
 
 UNKNOWN_VERSION = "unknown"
 VERSION_ENV_VARS = ("HEADROOM_VERSION", "HEADROOM_BUILD_VERSION")
-RELEASE_VERSION_RE = re.compile(r"^v?\d+\.\d+\.\d+$")
+RELEASE_VERSION_RE = re.compile(
+    r"^v?\d+\.\d+\.\d+(?:\+[a-z0-9]+(?:[._-][a-z0-9]+)*)?$",
+    re.IGNORECASE,
+)
 
 
 def _clean_version(value: object) -> str | None:

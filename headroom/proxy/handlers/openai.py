@@ -108,6 +108,19 @@ _CCR_HASH_RE = re.compile(
     r"(?:Retrieve (?:more|original): hash=|<<ccr:)([a-fA-F0-9]{12,24})(?=[^a-fA-F0-9]|$)"
 )
 _BARE_CCR_HASH_RE = re.compile(r"[a-fA-F0-9]{12,24}")
+_9ROUTER_CORRELATION_HEADER = b"x-9router-correlation-id"
+_9ROUTER_CORRELATION_RE = re.compile(rb"hrc_[0-9a-f]{32}")
+
+
+def _validated_9router_correlation_id(request: Request) -> str | None:
+    values = [
+        value for name, value in request.headers.raw if name.lower() == _9ROUTER_CORRELATION_HEADER
+    ]
+    if not values:
+        return None
+    if len(values) != 1 or _9ROUTER_CORRELATION_RE.fullmatch(values[0]) is None:
+        raise ValueError("Invalid X-9Router-Correlation-ID header")
+    return values[0].decode("ascii")
 
 
 def _response_ccr_hashes(messages: list[dict[str, Any]], markers: list[str]) -> list[str]:
@@ -9512,6 +9525,14 @@ class OpenAIHandlerMixin:
         """
         from fastapi.responses import JSONResponse
 
+        try:
+            correlation_id = _validated_9router_correlation_id(request)
+        except ValueError as error:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"type": "invalid_request", "message": str(error)}},
+            )
+
         from headroom.proxy.helpers import _read_request_json
 
         # Check bypass header
@@ -9727,6 +9748,7 @@ class OpenAIHandlerMixin:
                         if hasattr(self, "_next_request_id")
                         else f"compress_{int(time.time())}"
                     ),
+                    correlation_id=correlation_id,
                     provider="compress",
                     model=model if isinstance(model, str) else str(model),
                     original_tokens=tokens_before,
@@ -9779,6 +9801,7 @@ class OpenAIHandlerMixin:
                         if hasattr(self, "_next_request_id")
                         else f"compress_{int(time.time())}"
                     ),
+                    correlation_id=correlation_id,
                     provider="compress",
                     model=model if isinstance(model, str) else str(model),
                     original_tokens=0,
@@ -9809,7 +9832,30 @@ class OpenAIHandlerMixin:
             )
         except Exception as e:
             logger.exception("Compression failed: %s", e)
-            await self.metrics.record_failed(provider="compress")
+            latency_ms = (time.time() - start_time) * 1000
+            await self._record_request_outcome(
+                RequestOutcome(
+                    request_id=(
+                        await self._next_request_id()
+                        if hasattr(self, "_next_request_id")
+                        else f"compress_{int(time.time())}"
+                    ),
+                    correlation_id=correlation_id,
+                    provider="compress",
+                    model=model if isinstance(model, str) else str(model),
+                    original_tokens=0,
+                    optimized_tokens=0,
+                    output_tokens=0,
+                    tokens_saved=0,
+                    attempted_input_tokens=0,
+                    status_code=503,
+                    total_latency_ms=latency_ms,
+                    overhead_ms=latency_ms,
+                    num_messages=len(messages) if isinstance(messages, list) else 0,
+                    tags=tags,
+                    client=client,
+                )
+            )
             return JSONResponse(
                 status_code=503,
                 content={

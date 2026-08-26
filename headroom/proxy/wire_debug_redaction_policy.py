@@ -11,6 +11,7 @@ WIRE_DEBUG_SECRET_KEYS = (
     "set-cookie",
     "api-key",
     "x-api-key",
+    "x-9router-correlation-id",
     "openai-api-key",
     "anthropic-api-key",
     "access_token",

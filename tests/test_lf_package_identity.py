@@ -14,9 +14,10 @@ import pytest
 from packaging.utils import canonicalize_name
 
 ROOT = Path(__file__).resolve().parents[1]
-RECEIPT_PATH = ROOT / "docs/lf-build-receipts/headroom-ai-0.36.5+lf2.txt"
+RECEIPT_PATH = ROOT / "docs/lf-build-receipts/headroom-ai-0.36.5+lf3.txt"
+PREVIOUS_RECEIPT_PATH = ROOT / "docs/lf-build-receipts/headroom-ai-0.36.5+lf2.txt"
 EXPECTED_NAME = "headroom-ai"
-EXPECTED_VERSION = "0.36.5+lf2"
+EXPECTED_VERSION = "0.36.5+lf3"
 REQUIRED_RECEIPT_KEYS = {
     "source_commit",
     "upstream_commit",
@@ -63,7 +64,7 @@ def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
 
 
 def _receipt_at(commit: str) -> dict[str, str]:
-    content = _git("show", f"{commit}:{RECEIPT_PATH.relative_to(ROOT)}").stdout
+    content = _git("show", f"{commit}:{PREVIOUS_RECEIPT_PATH.relative_to(ROOT)}").stdout
     rows = [line.split("=", 1) for line in content.splitlines()]
     assert all(len(row) == 2 and row[0] and row[1] for row in rows)
     return dict(rows)
@@ -92,7 +93,9 @@ def _verify_receipt(receipt: dict[str, str], wheel: Path, attestation: str = "HE
 
     source_pyproject = _git("show", f"{parent}:pyproject.toml").stdout
     source_handler = _git("show", f"{parent}:headroom/proxy/handlers/openai.py").stdout
-    assert 'version = "0.36.5+lf2"' in source_pyproject
+    source_policy = _git("show", f"{parent}:headroom/proxy/wire_debug_redaction_policy.py").stdout
+    assert 'version = "0.36.5+lf3"' in source_pyproject
+    assert '"x-9router-correlation-id"' in source_policy
     assert "_validated_9router_correlation_id" in source_handler
     assert "correlation_id=correlation_id" in source_handler
 

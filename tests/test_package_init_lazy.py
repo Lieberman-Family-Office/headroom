@@ -77,11 +77,14 @@ def test_version_prefers_explicit_build_env(monkeypatch) -> None:
 def test_version_label_helpers_only_prefix_release_versions() -> None:
     assert version_module.is_release_version("0.29.0") is True
     assert version_module.is_release_version("v0.29.0") is True
-    assert version_module.normalize_release_version("v0.29.0") == "0.29.0"
+    assert version_module.is_release_version("0.36.5+lf1") is True
+    assert version_module.normalize_release_version("0.36.5+lf1") == "0.36.5+lf1"
+    assert version_module.format_version_label("0.36.5+lf1") == "v0.36.5+lf1"
     assert version_module.is_release_version("source-build+g6266a1d774b5") is False
     assert version_module.is_release_version("source-build+sha.abcdef123456") is False
     assert version_module.is_release_version("6266a1d") is False
-    assert version_module.is_release_version("0.29.0+gabcdef0") is False
+    assert version_module.is_release_version("0.29.0+gabcdef0") is True
+    assert version_module.normalize_release_version("0.29.0+gabcdef0") == "0.29.0+gabcdef0"
 
     assert version_module.format_version_label("0.29.0") == "v0.29.0"
     assert version_module.format_version_label("v0.29.0") == "v0.29.0"

@@ -145,35 +145,38 @@ def _is_windows() -> bool:
     return sys.platform.startswith("win")
 
 
-def _start_deployment(
-    manifest: DeploymentManifest,
-    *,
-    assume_start_lock: bool = False,
-    force_supervisor_start: bool = False,
+def _start_deployment_under_runtime_lock(
+    manifest: DeploymentManifest, *, force_supervisor_start: bool
 ) -> None:
-    if not assume_start_lock:
-        with acquire_runtime_start_lock(manifest.profile) as acquired:
-            if not acquired:
-                click.echo(f"Deployment '{manifest.profile}' start is already in progress.")
-                return
-            _start_deployment(
-                manifest,
-                assume_start_lock=True,
-                force_supervisor_start=force_supervisor_start,
-            )
+    with acquire_runtime_start_lock(manifest.profile) as acquired:
+        if not acquired:
+            click.echo(f"Deployment '{manifest.profile}' start is already in progress.")
             return
+        _start_deployment(
+            manifest,
+            assume_start_lock=True,
+            force_supervisor_start=force_supervisor_start,
+        )
 
-    if not force_supervisor_start and probe_ready(manifest.health_url):
-        return
+
+def _require_docker_for_deployment(manifest: DeploymentManifest) -> None:
     if manifest.preset == InstallPreset.PERSISTENT_DOCKER.value and shutil.which("docker") is None:
         raise click.ClickException(
             "Docker is required for this deployment but 'docker' was not found on PATH."
         )
-    if not force_supervisor_start and runtime_status(manifest) == "running":
-        if wait_ready(manifest, timeout_seconds=_STARTUP_READY_TIMEOUT_SECONDS):
-            return
-        stop_runtime(manifest)
 
+
+def _live_runtime_became_ready(manifest: DeploymentManifest) -> bool:
+    """Give an existing runtime its grace period, stopping it when it stays unready."""
+    if runtime_status(manifest) != "running":
+        return False
+    if wait_ready(manifest, timeout_seconds=_STARTUP_READY_TIMEOUT_SECONDS):
+        return True
+    stop_runtime(manifest)
+    return False
+
+
+def _launch_deployment_runtime(manifest: DeploymentManifest) -> None:
     try:
         if manifest.preset == InstallPreset.PERSISTENT_DOCKER.value:
             start_persistent_docker(manifest)
@@ -189,6 +192,27 @@ def _start_deployment(
             f"Cannot start deployment '{manifest.profile}': command failed "
             f"({' '.join(map(str, e.cmd)) if isinstance(e.cmd, list | tuple) else e.cmd})"
         ) from None
+
+
+def _start_deployment(
+    manifest: DeploymentManifest,
+    *,
+    assume_start_lock: bool = False,
+    force_supervisor_start: bool = False,
+) -> None:
+    if not assume_start_lock:
+        _start_deployment_under_runtime_lock(
+            manifest, force_supervisor_start=force_supervisor_start
+        )
+        return
+
+    if not force_supervisor_start and probe_ready(manifest.health_url):
+        return
+    _require_docker_for_deployment(manifest)
+    if not force_supervisor_start and _live_runtime_became_ready(manifest):
+        return
+
+    _launch_deployment_runtime(manifest)
 
     if not wait_ready(manifest, timeout_seconds=45):
         raise click.ClickException(

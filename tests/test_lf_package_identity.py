@@ -62,31 +62,36 @@ def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _receipt_at(commit: str) -> dict[str, str]:
+    content = _git("show", f"{commit}:{RECEIPT_PATH.relative_to(ROOT)}").stdout
+    rows = [line.split("=", 1) for line in content.splitlines()]
+    assert all(len(row) == 2 and row[0] and row[1] for row in rows)
+    return dict(rows)
+
+
 def _verify_receipt(receipt: dict[str, str], wheel: Path, attestation: str = "HEAD") -> None:
     assert canonicalize_name(receipt["distribution"]) == EXPECTED_NAME
     assert receipt["version"] == EXPECTED_VERSION
     assert receipt["wheel"] == wheel.name
     assert receipt["artifact_location"] == "external and untracked"
     assert hashlib.sha256(wheel.read_bytes()).hexdigest() == receipt["sha256"]
+
+    parent = _git("rev-parse", f"{attestation}^").stdout.strip()
+    assert receipt["source_commit"] == parent
     assert (
         _git(
             "merge-base", "--is-ancestor", receipt["source_commit"], attestation, check=False
         ).returncode
         == 0
     )
-    assert (
-        _git(
-            "cat-file",
-            "-e",
-            f"{receipt['source_commit']}:{RECEIPT_PATH.relative_to(ROOT)}",
-            check=False,
-        ).returncode
-        != 0
-    )
-    source_pyproject = _git("show", f"{receipt['source_commit']}:pyproject.toml").stdout
-    source_handler = _git(
-        "show", f"{receipt['source_commit']}:headroom/proxy/handlers/openai.py"
-    ).stdout
+    previous_receipt = _receipt_at(parent)
+    assert previous_receipt != receipt
+    assert previous_receipt["source_commit"] != parent
+    changed = set(_git("diff", "--name-only", parent, attestation).stdout.splitlines())
+    assert changed == {RECEIPT_PATH.relative_to(ROOT).as_posix()}
+
+    source_pyproject = _git("show", f"{parent}:pyproject.toml").stdout
+    source_handler = _git("show", f"{parent}:headroom/proxy/handlers/openai.py").stdout
     assert 'version = "0.36.5+lf2"' in source_pyproject
     assert "_validated_9router_correlation_id" in source_handler
     assert "correlation_id=correlation_id" in source_handler
@@ -112,6 +117,7 @@ def test_receipt_mutations_are_rejected(tmp_path: Path) -> None:
         {**receipt, "sha256": "0" * 64},
         {**receipt, "source_commit": "0" * 40},
         {**receipt, "source_commit": _git("rev-parse", "upstream/main").stdout.strip()},
+        {**receipt, "source_commit": _git("rev-parse", "HEAD^^").stdout.strip()},
         {**receipt, "distribution": "other-package"},
         {**receipt, "version": "0.36.5+lf1"},
     )
@@ -123,6 +129,47 @@ def test_receipt_mutations_are_rejected(tmp_path: Path) -> None:
     other.write_bytes(b"different wheel")
     with pytest.raises(AssertionError):
         _verify_receipt(receipt, other)
+
+
+def _synthetic_attestation(parent: str, extra_path: str, tmp_path: Path) -> str:
+    env = os.environ.copy()
+    env["GIT_INDEX_FILE"] = str(tmp_path / extra_path.replace("/", "_"))
+    subprocess.run(["git", "read-tree", parent], cwd=ROOT, env=env, check=True)
+    for path in (RECEIPT_PATH.relative_to(ROOT).as_posix(), extra_path):
+        blob = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=ROOT,
+            input=f"mutation:{path}\n",
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
+        subprocess.run(
+            ["git", "update-index", "--add", "--cacheinfo", "100644", blob, path],
+            cwd=ROOT,
+            env=env,
+            check=True,
+        )
+    tree = subprocess.run(
+        ["git", "write-tree"], cwd=ROOT, env=env, text=True, capture_output=True, check=True
+    ).stdout.strip()
+    return subprocess.run(
+        ["git", "commit-tree", tree, "-p", parent, "-m", "synthetic mutation"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+
+
+def test_attestation_with_verifier_or_unrelated_change_is_rejected(tmp_path: Path) -> None:
+    wheel = _wheel_path()
+    receipt = _read_receipt()
+    parent = receipt["source_commit"]
+    for extra_path in (Path(__file__).relative_to(ROOT).as_posix(), "README.md"):
+        attestation = _synthetic_attestation(parent, extra_path, tmp_path)
+        with pytest.raises(AssertionError):
+            _verify_receipt(receipt, wheel, attestation)
 
 
 def test_built_wheel_has_lf_identity_and_installs(tmp_path: Path) -> None:

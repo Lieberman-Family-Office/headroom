@@ -321,6 +321,43 @@ async def test_funnel_skips_cost_tracker_when_absent() -> None:
 
 
 @pytest.mark.asyncio
+async def test_funnel_logs_correlation_without_adding_it_to_perf_line() -> None:
+    correlation_id = "hrc_0123456789abcdef0123456789abcdef"
+    h = _FunnelHarness()
+    target = logging.getLogger("headroom.proxy")
+    captured: list[logging.LogRecord] = []
+
+    class _H(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record)
+
+    handler = _H(level=logging.INFO)
+    target.addHandler(handler)
+    prior_level = target.level
+    target.setLevel(logging.INFO)
+    try:
+        await h._record_request_outcome(_outcome(correlation_id=correlation_id))
+    finally:
+        target.removeHandler(handler)
+        target.setLevel(prior_level)
+
+    assert h.logger.logs[0].correlation_id == correlation_id
+    perf_lines = [record.getMessage() for record in captured if " PERF " in record.getMessage()]
+    assert len(perf_lines) == 1
+    assert correlation_id not in perf_lines[0]
+    assert "correlation" not in perf_lines[0]
+
+
+@pytest.mark.asyncio
+async def test_funnel_logs_absent_correlation_as_none() -> None:
+    h = _FunnelHarness()
+
+    await h._record_request_outcome(_outcome())
+
+    assert h.logger.logs[0].correlation_id is None
+
+
+@pytest.mark.asyncio
 async def test_funnel_logs_request_with_derived_cache_hit() -> None:
     """The RequestLog row needs cache_hit derived from cache_read>0, not
     the hardcoded False that 9 of 18 pre-refactor sites used."""

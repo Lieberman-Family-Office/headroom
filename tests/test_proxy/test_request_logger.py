@@ -34,6 +34,16 @@ def _entry(**overrides) -> RequestLog:
     return RequestLog(**base)
 
 
+def test_get_recent_omits_correlation_until_stats_exposure() -> None:
+    logger = RequestLogger(log_file=None)
+    entry = _entry(correlation_id="hrc_0123456789abcdef0123456789abcdef")
+
+    logger.log(entry)
+
+    assert entry.correlation_id == "hrc_0123456789abcdef0123456789abcdef"
+    assert "correlation_id" not in logger.get_recent(1)[0]
+
+
 def test_get_recent_strips_compressed_messages_alongside_request_and_response():
     logger = RequestLogger(log_file=None, log_full_messages=True)
     logger.log(

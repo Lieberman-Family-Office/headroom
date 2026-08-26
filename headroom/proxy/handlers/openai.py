@@ -9526,7 +9526,7 @@ class OpenAIHandlerMixin:
         from fastapi.responses import JSONResponse
 
         try:
-            _correlation_id = _validated_9router_correlation_id(request)
+            correlation_id = _validated_9router_correlation_id(request)
         except ValueError as error:
             return JSONResponse(
                 status_code=400,
@@ -9748,6 +9748,7 @@ class OpenAIHandlerMixin:
                         if hasattr(self, "_next_request_id")
                         else f"compress_{int(time.time())}"
                     ),
+                    correlation_id=correlation_id,
                     provider="compress",
                     model=model if isinstance(model, str) else str(model),
                     original_tokens=tokens_before,
@@ -9800,6 +9801,7 @@ class OpenAIHandlerMixin:
                         if hasattr(self, "_next_request_id")
                         else f"compress_{int(time.time())}"
                     ),
+                    correlation_id=correlation_id,
                     provider="compress",
                     model=model if isinstance(model, str) else str(model),
                     original_tokens=0,
@@ -9830,7 +9832,30 @@ class OpenAIHandlerMixin:
             )
         except Exception as e:
             logger.exception("Compression failed: %s", e)
-            await self.metrics.record_failed(provider="compress")
+            latency_ms = (time.time() - start_time) * 1000
+            await self._record_request_outcome(
+                RequestOutcome(
+                    request_id=(
+                        await self._next_request_id()
+                        if hasattr(self, "_next_request_id")
+                        else f"compress_{int(time.time())}"
+                    ),
+                    correlation_id=correlation_id,
+                    provider="compress",
+                    model=model if isinstance(model, str) else str(model),
+                    original_tokens=0,
+                    optimized_tokens=0,
+                    output_tokens=0,
+                    tokens_saved=0,
+                    attempted_input_tokens=0,
+                    status_code=503,
+                    total_latency_ms=latency_ms,
+                    overhead_ms=latency_ms,
+                    num_messages=len(messages) if isinstance(messages, list) else 0,
+                    tags=tags,
+                    client=client,
+                )
+            )
             return JSONResponse(
                 status_code=503,
                 content={

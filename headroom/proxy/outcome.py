@@ -88,6 +88,7 @@ class RequestOutcome:
     output_tokens: int
     tokens_saved: int
     attempted_input_tokens: int
+    correlation_id: str | None = None
     # Optional correlation id for the human-readable PERF line. Most requests
     # use ``request_id`` for both storage identity and log correlation. A
     # long-lived WebSocket session is different: each emitted feed row needs a
@@ -566,6 +567,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         request_logger.log(
             RequestLog(
                 request_id=outcome.request_id,
+                correlation_id=outcome.correlation_id,
                 # Request logs are consumed by browsers in arbitrary time zones.
                 # Include the UTC offset so relative-age calculations represent
                 # the same instant regardless of where the proxy runs.

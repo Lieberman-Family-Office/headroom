@@ -151,7 +151,13 @@ class RequestLogger:
             {
                 k: v
                 for k, v in asdict(e).items()
-                if k not in ("request_messages", "compressed_messages", "response_content")
+                if k
+                not in (
+                    "correlation_id",
+                    "request_messages",
+                    "compressed_messages",
+                    "response_content",
+                )
             }
             for e in entries
         ]

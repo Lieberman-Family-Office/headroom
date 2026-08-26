@@ -71,6 +71,7 @@ class RequestLog:
     tags: dict[str, Any]
     cache_hit: bool
     transforms_applied: list[str]
+    correlation_id: str | None = None
 
     # Per-request attribution. Headline totals remain authoritative, so these
     # explanatory rows are never added a second time.

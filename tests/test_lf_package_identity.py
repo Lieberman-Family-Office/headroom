@@ -26,6 +26,14 @@ def _wheel_path() -> Path:
     return wheel
 
 
+def _expected_sha256() -> str:
+    value = os.environ.get("LF_HEADROOM_WHEEL_SHA256")
+    if not value:
+        pytest.fail("LF_HEADROOM_WHEEL_SHA256 must name the expected artifact receipt")
+    assert len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+    return value
+
+
 def _clean_env() -> dict[str, str]:
     env = os.environ.copy()
     env.pop("HEADROOM_VERSION", None)
@@ -34,10 +42,19 @@ def _clean_env() -> dict[str, str]:
     return env
 
 
+def test_wheel_receipt_rejects_mutated_expected_sha(monkeypatch, tmp_path: Path) -> None:
+    wheel = tmp_path / "headroom_ai-0.36.5+lf1-test.whl"
+    wheel.write_bytes(b"wheel")
+    monkeypatch.setenv("LF_HEADROOM_WHEEL", str(wheel))
+    monkeypatch.setenv("LF_HEADROOM_WHEEL_SHA256", "0" * 64)
+
+    assert hashlib.sha256(_wheel_path().read_bytes()).hexdigest() != _expected_sha256()
+
+
 def test_built_wheel_has_lf_identity_and_installs(tmp_path: Path) -> None:
     wheel = _wheel_path()
     assert wheel.name.startswith("headroom_ai-0.36.5+lf1-")
-    assert hashlib.sha256(wheel.read_bytes()).hexdigest()
+    assert hashlib.sha256(wheel.read_bytes()).hexdigest() == _expected_sha256()
 
     with zipfile.ZipFile(wheel) as archive:
         names = archive.namelist()

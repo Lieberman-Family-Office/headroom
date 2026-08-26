@@ -67,6 +67,42 @@ def test_stats_recent_requests_conditionally_serializes_correlation_only() -> No
     assert unchanged_correlated == uncorrelated | {"request_id": "correlated"}
 
 
+def test_stats_correlation_stays_joined_to_request_id_across_interleaved_append(
+    monkeypatch,
+) -> None:
+    """An append landing between telemetry reads must not shift the correlation join."""
+
+    with _client() as client:
+        logger = client.app.state.proxy.logger
+        for index in range(100):
+            logger.log(_entry(f"request-{index}", f"hrc_{index:032x}"))
+
+        appended = False
+
+        def interleave(method):
+            def wrapper(limit: int):
+                nonlocal appended
+                rows = method(limit)
+                if not appended:
+                    appended = True
+                    logger.log(_entry("interleaved", f"hrc_{999:032x}"))
+                return rows
+
+            return wrapper
+
+        monkeypatch.setattr(logger, "get_recent", interleave(logger.get_recent))
+        rows = client.get("/stats").json()["recent_requests"]
+
+    assert len(rows) == 25
+    for row in rows:
+        index = (
+            999
+            if row["request_id"] == "interleaved"
+            else int(row["request_id"].removeprefix("request-"))
+        )
+        assert row["correlation_id"] == f"hrc_{index:032x}"
+
+
 def test_correlation_does_not_change_savings_aggregates() -> None:
     with _client() as client:
         before = client.get("/stats").json()["persistent_savings"]

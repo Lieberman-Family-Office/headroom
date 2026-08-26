@@ -3864,12 +3864,9 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         return "missing"
 
     def _build_recent_request_payload(limit: int = RECENT_REQUEST_LOG_WINDOW) -> dict[str, Any]:
-        recent_request_logs = proxy.logger.get_recent(limit) if proxy.logger else []
-        recent_request_telemetry = (
-            proxy.logger.get_recent_with_messages(limit) if proxy.logger else []
-        )
+        recent_request_logs = proxy.logger.get_recent_for_stats(limit) if proxy.logger else []
         dashboard_recent_requests = []
-        for log, telemetry in reversed(list(zip(recent_request_logs, recent_request_telemetry))):
+        for log in reversed(recent_request_logs):
             token_accounting_status = _recent_request_token_accounting_status(log)
             dashboard_recent_requests.append(
                 {
@@ -3901,8 +3898,8 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                     "waste_signals": log.get("waste_signals"),
                     "tool_schema_saved_tokens": _tool_schema_saved_from_tags(log.get("tags")),
                     **(
-                        {"correlation_id": telemetry["correlation_id"]}
-                        if telemetry.get("correlation_id") is not None
+                        {"correlation_id": log["correlation_id"]}
+                        if log.get("correlation_id") is not None
                         else {}
                     ),
                 }

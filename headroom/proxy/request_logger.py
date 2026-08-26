@@ -97,6 +97,7 @@ class RequestLogger:
         self.log_full_messages = log_full_messages
         # Use deque with maxlen for automatic FIFO eviction
         self._logs: deque[RequestLog] = deque(maxlen=self.MAX_LOG_ENTRIES)
+        self._lock = Lock()
 
         if self.log_file:
             try:
@@ -161,7 +162,8 @@ class RequestLogger:
         if entry.response_content is not None:
             entry.response_content = redact_image_base64(entry.response_content)
 
-        self._logs.append(entry)
+        with self._lock:
+            self._logs.append(entry)
 
         if self.log_file:
             try:
@@ -172,8 +174,8 @@ class RequestLogger:
 
     def get_recent(self, n: int = 100) -> list[dict]:
         """Get recent log entries (without request/compressed messages and response_content)."""
-        # Convert deque to list for slicing (deque doesn't support slicing)
-        entries = list(self._logs)[-n:]
+        with self._lock:
+            entries = list(self._logs)[-n:]
         return [
             {
                 k: v
@@ -189,9 +191,41 @@ class RequestLogger:
             for e in entries
         ]
 
+    def get_recent_for_stats(self, n: int = 100) -> list[dict[str, Any]]:
+        """Return one atomic snapshot with correlation joined by request id."""
+        with self._lock:
+            entries = list(self._logs)[-n:]
+        rows = [
+            {
+                key: value
+                for key, value in asdict(entry).items()
+                if key
+                not in (
+                    "correlation_id",
+                    "request_messages",
+                    "compressed_messages",
+                    "response_content",
+                )
+            }
+            for entry in entries
+        ]
+        correlations = {entry.request_id: entry.correlation_id for entry in entries}
+        return [
+            {
+                **row,
+                **(
+                    {"correlation_id": correlations[row["request_id"]]}
+                    if correlations.get(row["request_id"]) is not None
+                    else {}
+                ),
+            }
+            for row in rows
+        ]
+
     def get_recent_with_messages(self, n: int = 20) -> list[dict]:
         """Get recent log entries including full request/response messages."""
-        entries = list(self._logs)[-n:]
+        with self._lock:
+            entries = list(self._logs)[-n:]
         return [asdict(e) for e in entries]
 
     def stats(self) -> dict:

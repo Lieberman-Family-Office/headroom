@@ -23,6 +23,9 @@ class FakeRequestLogger:
     def get_recent(self, limit: int) -> list[dict[str, object]]:
         return self._logs[-limit:]
 
+    def get_recent_for_stats(self, limit: int) -> list[dict[str, object]]:
+        return self.get_recent(limit)
+
 
 class FakeLogEntry(dict[str, object]):
     def __getattr__(self, name: str) -> object:

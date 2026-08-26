@@ -17,6 +17,7 @@ def _no_attached_wrappers(monkeypatch: pytest.MonkeyPatch) -> None:
     flaky. Individual tests override this to simulate attached wrappers.
     """
     monkeypatch.setattr(wrap_cli, "_live_proxy_clients", lambda *a, **kw: [])
+    monkeypatch.setattr(wrap_cli, "_check_proxy", lambda port: False)
 
 
 class _Manifest:
@@ -133,6 +134,7 @@ def test_ensure_proxy_reports_unbindable_port_before_starting_subprocess(monkeyp
 
 
 def test_ensure_proxy_restarts_idle_stale_persistent_deployment(monkeypatch) -> None:
+    monkeypatch.setattr(wrap_cli, "_HEADROOM_VERSION", "0.36.5")
     calls: list[str] = []
     health = {
         "version": "0.0.1",
@@ -286,6 +288,7 @@ def test_recover_persistent_proxy_warns_for_task_deployment(monkeypatch) -> None
 
 
 def test_ensure_proxy_restarts_idle_stale_ephemeral_proxy(monkeypatch) -> None:
+    monkeypatch.setattr(wrap_cli, "_HEADROOM_VERSION", "0.36.5")
     calls: list[object] = []
     health = {
         "version": "0.0.1",

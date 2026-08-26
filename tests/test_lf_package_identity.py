@@ -14,9 +14,9 @@ import pytest
 from packaging.utils import canonicalize_name
 
 ROOT = Path(__file__).resolve().parents[1]
-RECEIPT_PATH = ROOT / "docs/lf-build-receipts/headroom-ai-0.36.5+lf1.txt"
+RECEIPT_PATH = ROOT / "docs/lf-build-receipts/headroom-ai-0.36.5+lf2.txt"
 EXPECTED_NAME = "headroom-ai"
-EXPECTED_VERSION = "0.36.5+lf1"
+EXPECTED_VERSION = "0.36.5+lf2"
 REQUIRED_RECEIPT_KEYS = {
     "source_commit",
     "upstream_commit",
@@ -87,7 +87,7 @@ def _verify_receipt(receipt: dict[str, str], wheel: Path, attestation: str = "HE
     source_handler = _git(
         "show", f"{receipt['source_commit']}:headroom/proxy/handlers/openai.py"
     ).stdout
-    assert 'version = "0.36.5+lf1"' in source_pyproject
+    assert 'version = "0.36.5+lf2"' in source_pyproject
     assert "_validated_9router_correlation_id" in source_handler
     assert "correlation_id=correlation_id" in source_handler
 
@@ -113,7 +113,7 @@ def test_receipt_mutations_are_rejected(tmp_path: Path) -> None:
         {**receipt, "source_commit": "0" * 40},
         {**receipt, "source_commit": _git("rev-parse", "upstream/main").stdout.strip()},
         {**receipt, "distribution": "other-package"},
-        {**receipt, "version": "0.36.5+lf2"},
+        {**receipt, "version": "0.36.5+lf1"},
     )
     for mutated in mutations:
         with pytest.raises((AssertionError, subprocess.CalledProcessError)):

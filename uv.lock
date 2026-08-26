@@ -1668,7 +1668,7 @@ wheels = [
 
 [[package]]
 name = "headroom-ai"
-version = "0.36.5+lf1"
+version = "0.36.5+lf2"
 source = { editable = "." }
 dependencies = [
     { name = "ast-grep-cli" },

@@ -1,0 +1,11 @@
+source_commit=2819a43c83bbbcda51bc188944caac386ce75297
+upstream_commit=c2fbb4eed0c47973f8baaa88e45be0e51e38e2e2
+upstream_describe=v0.36.5-10-gc2fbb4ee
+distribution=headroom-ai
+version=0.36.5+lf2
+wheel=headroom_ai-0.36.5+lf2-cp310-abi3-macosx_11_0_arm64.whl
+sha256=b0bafdeaf04d33d478168e4ae7379191d4bc6fb70d99b4b334e025ca27c2a879
+platform=macOS 11.0+ ARM64, cp310-abi3
+python=CPython 3.12.13
+tests=version-sync/root-server 13 passed; identity 3 passed; install/restart 70 passed; ruff check and format passed
+artifact_location=external and untracked

@@ -485,7 +485,7 @@ def test_install_status_survives_non_dict_config(monkeypatch) -> None:
     assert "Backend:    anthropic" in result.output
 
 
-def test_install_restart_uses_internal_helpers(monkeypatch) -> None:
+def test_install_restart_starts_supervisor_even_while_old_process_is_ready(monkeypatch) -> None:
     runner = CliRunner()
     calls: list[str] = []
 
@@ -518,8 +518,7 @@ def test_install_restart_uses_internal_helpers(monkeypatch) -> None:
         "headroom.cli.install.apply_mutations", lambda manifest: calls.append("apply") or []
     )
     monkeypatch.setattr("headroom.cli.install.save_manifest", lambda manifest: calls.append("save"))
-    monkeypatch.setattr("headroom.cli.install.probe_ready", lambda url: False)
-    monkeypatch.setattr("headroom.cli.install.runtime_status", lambda manifest: "stopped")
+    monkeypatch.setattr("headroom.cli.install.probe_ready", lambda url: True)
 
     result = runner.invoke(main, ["install", "restart"])
 
@@ -534,6 +533,33 @@ def test_install_restart_uses_internal_helpers(monkeypatch) -> None:
         "apply",
         "save",
     ]
+
+
+def test_install_restart_does_not_report_success_when_supervisor_start_fails(monkeypatch) -> None:
+    manifest = SimpleNamespace(
+        profile="default",
+        preset="persistent-service",
+        supervisor_kind="service",
+        scope="user",
+        runtime_kind="python",
+        health_url="http://127.0.0.1:8787/readyz",
+        mutations=[],
+    )
+    monkeypatch.setattr(inst, "load_manifest", lambda profile: manifest)
+    monkeypatch.setattr(inst, "stop_supervisor", lambda deployment: None)
+    monkeypatch.setattr(inst, "stop_runtime", lambda deployment: None)
+    monkeypatch.setattr(inst, "probe_ready", lambda url: True)
+    monkeypatch.setattr(
+        inst,
+        "start_supervisor",
+        lambda deployment: (_ for _ in ()).throw(click.ClickException("could not start")),
+    )
+
+    result = CliRunner().invoke(main, ["install", "restart"])
+
+    assert result.exit_code != 0
+    assert "could not start" in result.output
+    assert "Restarted deployment" not in result.output
 
 
 def test_install_start_noops_when_already_healthy(monkeypatch) -> None:

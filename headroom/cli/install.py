@@ -145,22 +145,31 @@ def _is_windows() -> bool:
     return sys.platform.startswith("win")
 
 
-def _start_deployment(manifest: DeploymentManifest, *, assume_start_lock: bool = False) -> None:
+def _start_deployment(
+    manifest: DeploymentManifest,
+    *,
+    assume_start_lock: bool = False,
+    force_supervisor_start: bool = False,
+) -> None:
     if not assume_start_lock:
         with acquire_runtime_start_lock(manifest.profile) as acquired:
             if not acquired:
                 click.echo(f"Deployment '{manifest.profile}' start is already in progress.")
                 return
-            _start_deployment(manifest, assume_start_lock=True)
+            _start_deployment(
+                manifest,
+                assume_start_lock=True,
+                force_supervisor_start=force_supervisor_start,
+            )
             return
 
-    if probe_ready(manifest.health_url):
+    if not force_supervisor_start and probe_ready(manifest.health_url):
         return
     if manifest.preset == InstallPreset.PERSISTENT_DOCKER.value and shutil.which("docker") is None:
         raise click.ClickException(
             "Docker is required for this deployment but 'docker' was not found on PATH."
         )
-    if runtime_status(manifest) == "running":
+    if not force_supervisor_start and runtime_status(manifest) == "running":
         if wait_ready(manifest, timeout_seconds=_STARTUP_READY_TIMEOUT_SECONDS):
             return
         stop_runtime(manifest)
@@ -868,7 +877,7 @@ def install_restart(profile: str) -> None:
     _reject_task_lifecycle(manifest, "restart")
     _deactivate_deployment_mutations(manifest)
     _stop_deployment(manifest)
-    _start_deployment(manifest)
+    _start_deployment(manifest, force_supervisor_start=True)
     _activate_deployment_mutations(manifest)
     click.echo(f"Restarted deployment '{profile}'.")
 

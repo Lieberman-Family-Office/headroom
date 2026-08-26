@@ -84,6 +84,109 @@ class TestCompressEndpointValidation:
         assert data["error"]["type"] == "invalid_request"
 
 
+class TestCompressEndpointCorrelation:
+    """Validate the optional 9router correlation header at the route boundary."""
+
+    CORRELATION_ID = "hrc_0123456789abcdef0123456789abcdef"
+    BODY = {
+        "messages": [{"role": "user", "content": "body sentinel"}],
+        "model": "gpt-4",
+        "tools": [{"type": "function", "function": {"name": "tool_sentinel"}}],
+    }
+
+    def test_absent_preserves_existing_response(self, client):
+        response = client.post("/v1/compress", json={"messages": [], "model": "gpt-4"})
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "messages": [],
+            "tokens_before": 0,
+            "tokens_after": 0,
+            "tokens_saved": 0,
+            "compression_ratio": 1.0,
+            "transforms_applied": [],
+            "ccr_hashes": [],
+        }
+
+    def test_valid_reaches_handler_without_propagating_value(self, client, monkeypatch):
+        proxy = client.app.state.proxy
+        result = SimpleNamespace(
+            messages=self.BODY["messages"],
+            tokens_before=4,
+            tokens_after=4,
+            transforms_applied=[],
+            transforms_summary={},
+            markers_inserted=[],
+        )
+        transform = AsyncMock(return_value=result)
+        monkeypatch.setattr(proxy, "_run_compression_in_executor", transform)
+        monkeypatch.setattr(proxy, "_record_request_outcome", AsyncMock())
+
+        response = client.post(
+            "/v1/compress",
+            json=self.BODY,
+            headers={"X-9Router-Correlation-ID": self.CORRELATION_ID},
+        )
+
+        assert response.status_code == 200
+        transform.assert_awaited_once()
+        serialized = json.dumps(response.json())
+        assert self.CORRELATION_ID not in json.dumps(self.BODY)
+        assert self.CORRELATION_ID not in serialized
+        assert self.CORRELATION_ID not in json.dumps(self.BODY["messages"])
+        assert self.CORRELATION_ID not in json.dumps(self.BODY["tools"])
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            [("X-9Router-Correlation-ID", "")],
+            [
+                ("X-9Router-Correlation-ID", CORRELATION_ID),
+                ("X-9Router-Correlation-ID", CORRELATION_ID),
+            ],
+            [("X-9Router-Correlation-ID", f"{CORRELATION_ID},{CORRELATION_ID}")],
+            [("X-9Router-Correlation-ID", "hrc_0123456789ABCDEF0123456789ABCDEF")],
+            [("X-9Router-Correlation-ID", "hrc_0123456789abcdef0123456789abcde")],
+            [("X-9Router-Correlation-ID", "hrc_0123456789abcdef0123456789abcdef0")],
+            [(b"X-9Router-Correlation-ID", b"hrc_0123456789abcdef0123456789abc\xff")],
+            [("X-9Router-Correlation-ID", "not-a-correlation-id")],
+        ],
+        ids=[
+            "empty",
+            "duplicate-raw-headers",
+            "comma-joined",
+            "uppercase",
+            "short",
+            "long",
+            "non-ascii",
+            "malformed",
+        ],
+    )
+    def test_invalid_returns_400_before_transformation(self, client, monkeypatch, headers):
+        transform = AsyncMock(side_effect=AssertionError("transformation must not run"))
+        monkeypatch.setattr(client.app.state.proxy, "_run_compression_in_executor", transform)
+
+        response = client.post("/v1/compress", json=self.BODY, headers=headers)
+
+        assert response.status_code == 400
+        assert response.json()["error"]["type"] == "invalid_request"
+        transform.assert_not_awaited()
+
+    def test_validator_returns_valid_value_for_internal_use(self):
+        from starlette.requests import Request
+
+        from headroom.proxy.handlers.openai import _validated_9router_correlation_id
+
+        request = Request(
+            {
+                "type": "http",
+                "headers": [(b"x-9router-correlation-id", self.CORRELATION_ID.encode("ascii"))],
+            }
+        )
+
+        assert _validated_9router_correlation_id(request) == self.CORRELATION_ID
+
+
 class TestCompressEndpointBasic:
     """Test basic compress endpoint behavior."""
 

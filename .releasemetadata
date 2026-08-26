@@ -1,10 +1,10 @@
 {
-  "version": "0.36.5",
+  "version": "0.36.5+lf3",
   "packages": {
-    "pypi": "0.36.5",
-    "npm-sdk": "0.36.5",
-    "npm-openclaw": "0.36.5",
-    "npm-opencode": "0.36.5",
-    "agent-hooks-plugin": "0.36.5"
+    "pypi": "0.36.5+lf3",
+    "npm-sdk": "0.36.5+lf3",
+    "npm-openclaw": "0.36.5+lf3",
+    "npm-opencode": "0.36.5+lf3",
+    "agent-hooks-plugin": "0.36.5+lf3"
   }
 }

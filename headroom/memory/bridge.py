@@ -126,6 +126,7 @@ class MemoryBridge:
             path.write_text(
                 json.dumps(self._sync_state, indent=2, default=str),
                 encoding="utf-8",
+                newline="\n",
             )
         except OSError as e:
             logger.warning(f"Bridge: Failed to save sync state to {path}: {e}")
@@ -390,7 +391,7 @@ class MemoryBridge:
         if path:
             path = Path(path).expanduser()
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(markdown, encoding="utf-8")
+            path.write_text(markdown, encoding="utf-8", newline="\n")
             logger.info(f"Bridge: Exported {len(memories)} memories to {path}")
 
             # Update sync state to avoid re-importing our own export
@@ -528,10 +529,7 @@ class MemoryBridge:
         user_id = user_id or self._config.user_id
         stats = SyncStats()
 
-        # Phase 1: Import from markdown
-        stats.import_stats = await self.import_from_markdown(paths=paths, user_id=user_id)
-
-        # Phase 2: Export new organic memories to markdown
+        # Importing a changed file advances last_sync; retain the previous export watermark.
         last_sync_str = self._sync_state.get("last_sync")
         since = None
         if last_sync_str:
@@ -540,6 +538,10 @@ class MemoryBridge:
             except (ValueError, TypeError):
                 pass
 
+        # Phase 1: Import from markdown
+        stats.import_stats = await self.import_from_markdown(paths=paths, user_id=user_id)
+
+        # Phase 2: Export new organic memories to markdown
         new_memories = await self._get_new_organic_memories(user_id, since)
 
         if new_memories and paths:
@@ -646,7 +648,7 @@ class MemoryBridge:
 
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(new_content, encoding="utf-8")
+            path.write_text(new_content, encoding="utf-8", newline="\n")
         except OSError as e:
             logger.error(f"Bridge: Failed to write {path}: {e}")
             return 0

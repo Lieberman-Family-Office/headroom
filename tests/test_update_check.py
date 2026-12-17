@@ -69,6 +69,18 @@ def test_select_latest_skips_fully_yanked():
     assert uc._select_latest(data, allow_pre=False) == "0.26.0"
 
 
+def test_select_latest_skips_release_with_no_files():
+    data = {"releases": {"1.0.0": [{"yanked": False}], "9.9.9": []}}
+    assert uc._select_latest(data, allow_pre=False) == "1.0.0"
+
+
+def test_select_latest_no_fallback_when_every_release_is_unavailable():
+    data = {"releases": {"9.9.9": []}, "info": {"version": "9.9.9"}}
+    assert uc._select_latest(data, allow_pre=False) is None
+    data = {"releases": {"9.9.9": [{"yanked": True}]}, "info": {"version": "9.9.9"}}
+    assert uc._select_latest(data, allow_pre=False) is None
+
+
 def test_select_latest_falls_back_to_info_version():
     data = {"releases": {}, "info": {"version": "0.26.0"}}
     assert uc._select_latest(data, allow_pre=False) == "0.26.0"
@@ -126,6 +138,20 @@ def test_should_check_true_when_stale():
     now = time.time()
     uc.write_cache("0.27.0", now=now)
     assert uc.should_check(now=now + uc._CHECK_TTL_SECONDS + 1) is True
+
+
+@pytest.mark.parametrize(
+    "raw_last_check",
+    ["1700002592000.0", "1e18", "NaN", "Infinity", "1" + "0" * 400],
+    ids=["30-days-ahead", "huge-float", "nan", "infinity", "huge-int"],
+)
+def test_should_check_true_when_last_check_is_not_in_the_past(_workspace, raw_last_check):
+    # Nothing but a probe rewrites the cache, so a timestamp the clock has not
+    # reached yet (skew, or a damaged file) must not count as fresh.
+    (_workspace / uc._CACHE_FILE).write_text(
+        f'{{"last_check": {raw_last_check}, "latest_version": "0.27.0"}}', encoding="utf-8"
+    )
+    assert uc.should_check(now=1_700_000_000.0) is True
 
 
 # --------------------------------------------------------------------------- #

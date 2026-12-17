@@ -1,6 +1,7 @@
 """Tests for provider model fallback and configuration."""
 
 import json
+import logging
 import os
 import tempfile
 from pathlib import Path
@@ -23,6 +24,22 @@ from headroom.providers.openai import (
 from headroom.providers.openai import (
     _load_custom_model_config as openai_load_config,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_developer_models_config(monkeypatch, tmp_path):
+    """Keep the developer's own ``models.json`` out of these tests.
+
+    Both loaders read ``~/.headroom/config/models.json`` (and the legacy
+    ``~/.headroom/models.json``) whenever it exists. The conftest scrub clears
+    ``HEADROOM_*`` but leaves ``Path.home()`` real, so on a machine with that
+    file its rows leaked into every test asserting on the loaded config.
+    Tests that need a config file still patch ``Path.home`` themselves; their
+    patch wins inside the test.
+    """
+    empty_home = tmp_path / "home"
+    empty_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: empty_home))
 
 
 class TestGoogleModelFallback:
@@ -90,10 +107,10 @@ class TestAnthropicModelFallback:
         provider = AnthropicProvider()
 
         # Future opus model should infer 200K and opus pricing
-        limit = provider.get_context_limit("claude-opus-5-20260101")
+        limit = provider.get_context_limit("claude-opus-6-20270101")
         assert limit == 200000
 
-        pricing = provider._get_pricing("claude-opus-5-20260101")
+        pricing = provider._get_pricing("claude-opus-6-20270101")
         assert pricing["input"] == 5.00
         assert pricing["output"] == 25.00
 
@@ -112,12 +129,33 @@ class TestAnthropicModelFallback:
         """Test pattern-based inference for haiku models."""
         provider = AnthropicProvider()
 
-        limit = provider.get_context_limit("claude-haiku-5-20260101")
+        limit = provider.get_context_limit("claude-haiku-6-20270101")
         assert limit == 200000
 
-        pricing = provider._get_pricing("claude-haiku-5-20260101")
+        pricing = provider._get_pricing("claude-haiku-6-20270101")
         assert pricing["input"] == 0.80
         assert pricing["output"] == 4.00
+
+    def test_pattern_based_inference_fable(self, monkeypatch):
+        """A future Fable model gets the 1M window and the latest Fable rates.
+
+        Every Fable release so far has a 1M window; before the fable tier an
+        unlisted one fell back to the 200K, Sonnet-priced Claude default.
+        LiteLLM is switched off because its ``get_model_info`` answers 200K for
+        any unknown ``claude-*`` id, which would mask the tier.
+        """
+        import headroom.providers.anthropic as anthropic_module
+
+        monkeypatch.setattr(anthropic_module, "_get_litellm_clients", lambda: (None, None))
+        provider = AnthropicProvider()
+
+        limit = provider.get_context_limit("claude-fable-6-20270101")
+        assert limit == 1_000_000
+
+        pricing = provider._get_pricing("claude-fable-6-20270101")
+        assert pricing["input"] == 8.00
+        assert pricing["output"] == 40.00
+        assert pricing["cached_input"] == 0.20
 
     def test_unknown_claude_model_fallback(self):
         """Test fallback for unknown Claude models."""
@@ -144,6 +182,7 @@ class TestAnthropicModelFallback:
         assert _infer_model_tier("claude-sonnet-4-20250514") == "sonnet"
         assert _infer_model_tier("claude-haiku-4-5-20251001") == "haiku"
         assert _infer_model_tier("claude-3-5-sonnet-latest") == "sonnet"
+        assert _infer_model_tier("claude-fable-6-20270101") == "fable"
         assert _infer_model_tier("CLAUDE-OPUS-FUTURE") == "opus"  # Case insensitive
         assert _infer_model_tier("some-other-model") is None
 
@@ -244,6 +283,51 @@ class TestAnthropicConfigLoading:
         with patch.dict(os.environ, {"HEADROOM_MODEL_LIMITS": raw}):
             loaded = anthropic_load_config()
             assert loaded == {"context_limits": {}, "pricing": {}}
+
+    def test_flat_shape_env_var_warns_that_it_had_no_effect(self, caplog):
+        """A JSON *object* using the intuitive-but-wrong flat shape
+        ``{"my-model": 262144}`` is silently ignored by the loader.
+
+        The unknown-model warning tells operators to "set HEADROOM_MODEL_LIMITS",
+        so the flat shape is the natural first guess. Without a diagnostic the
+        operator sees the conservative default silently persist and has no way
+        to tell the config was never applied. Assert we now say so explicitly.
+        """
+        with patch.dict(os.environ, {"HEADROOM_MODEL_LIMITS": '{"qwen3.8": 262144}'}):
+            with caplog.at_level(logging.WARNING, logger="headroom.providers.anthropic"):
+                loaded = anthropic_load_config()
+        assert loaded == {"context_limits": {}, "pricing": {}}
+        assert "NO EFFECT" in caplog.text
+        assert "context_limits" in caplog.text
+
+    def test_correct_shape_env_var_does_not_warn(self, caplog):
+        """The documented nested shape must apply cleanly and stay silent."""
+        cfg = '{"context_limits": {"qwen3.8": 262144}}'
+        with patch.dict(os.environ, {"HEADROOM_MODEL_LIMITS": cfg}):
+            with caplog.at_level(logging.WARNING, logger="headroom.providers.anthropic"):
+                loaded = anthropic_load_config()
+        assert loaded["context_limits"]["qwen3.8"] == 262144
+        assert "NO EFFECT" not in caplog.text
+
+    def test_other_provider_namespaced_env_var_does_not_warn(self, caplog):
+        """``{"openai": {"context_limits": ...}}`` is the documented shape for the
+        OpenAI loader. The Anthropic loader consumes nothing from it, which is
+        correct, so it must not claim the config had no effect."""
+        cfg = '{"openai": {"context_limits": {"gpt-x": 400000}}}'
+        with patch.dict(os.environ, {"HEADROOM_MODEL_LIMITS": cfg}):
+            with caplog.at_level(logging.WARNING, logger="headroom.providers.anthropic"):
+                loaded = anthropic_load_config()
+        assert loaded == {"context_limits": {}, "pricing": {}}
+        assert "NO EFFECT" not in caplog.text
+
+    def test_anthropic_section_without_known_keys_still_warns(self, caplog):
+        """An explicit ``anthropic`` section that carries none of the consumed
+        keys is the same silent no-op as the flat shape, so it warns."""
+        cfg = '{"anthropic": {"qwen3.8": 262144}}'
+        with patch.dict(os.environ, {"HEADROOM_MODEL_LIMITS": cfg}):
+            with caplog.at_level(logging.WARNING, logger="headroom.providers.anthropic"):
+                anthropic_load_config()
+        assert "NO EFFECT" in caplog.text
 
     def test_non_object_config_file_falls_back_to_defaults(self):
         """A models.json whose top level is not an object must not crash."""

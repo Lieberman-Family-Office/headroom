@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import click
@@ -39,6 +40,8 @@ def query_proxy_config(port: int) -> dict[str, Any] | None:
     except (OSError, urllib.error.URLError, ValueError, json.JSONDecodeError):
         return None
 
+    if not isinstance(payload, dict):
+        return None
     config = payload.get("config")
     if not isinstance(config, dict):
         return None
@@ -125,10 +128,22 @@ def _normalized_model_name(model: str | None) -> str:
     return value
 
 
+#: ``gpt-<major>`` with major >= 5 (gpt-5.4, gpt-6.1-sol, gpt-6-luna, ...).
+_GPT_MAJOR_RE = re.compile(r"gpt-(\d+)")
+
+
 def model_prefers_responses_api(model: str | None) -> bool:
-    """Return True for OpenAI reasoning models served via /responses."""
+    """Return True for OpenAI reasoning models served via /responses.
+
+    Copilot serves every GPT-5 and later model on ``/responses`` only, so the
+    check is on the major version rather than a fixed prefix list that a new
+    generation (``gpt-6.1-sol``) silently falls outside of.
+    """
     value = _normalized_model_name(model)
-    return value.startswith(("gpt-5", "o1", "o3"))
+    if value.startswith(("o1", "o3", "o4")):
+        return True
+    match = _GPT_MAJOR_RE.match(value)
+    return match is not None and int(match.group(1)) >= 5
 
 
 def copilot_model_from_args(
@@ -146,14 +161,115 @@ def copilot_model_from_args(
     return source.get("COPILOT_MODEL") or source.get("COPILOT_PROVIDER_MODEL_ID")
 
 
-def default_wire_api_for_model(model: str | None) -> str:
-    """Choose the Copilot OpenAI-compatible wire API for a model."""
+def _wire_api_from_supported_endpoints(endpoints: object) -> str | None:
+    """Map a Copilot ``/models`` entry's ``supported_endpoints`` to a wire API.
+
+    ``None`` when the entry lists both OpenAI wires (or neither): the family
+    rule then decides, matching the path the proxy itself picks.
+    """
+    if not isinstance(endpoints, list):
+        return None
+    chat = "/chat/completions" in endpoints
+    responses = "/responses" in endpoints
+    if chat == responses:
+        return None
+    return "responses" if responses else "completions"
+
+
+def default_wire_api_for_model(
+    model: str | None, models: Sequence[Mapping[str, Any]] | None = None
+) -> str:
+    """Choose the Copilot OpenAI-compatible wire API for a model.
+
+    ``models`` is Copilot's ``/models`` ``data`` list. A model served on only
+    one OpenAI wire gets that wire; otherwise the per-family rule (GPT-5+ and
+    o-series on ``responses``) applies. The proxy re-routes chat bodies by the
+    same family rule (``model_prefers_responses_api``), so the listing mainly
+    matters for models outside the GPT family (e.g. ``grok-*``).
+    """
+    wanted = _normalized_model_name(model)
+    for entry in models or ():
+        if str(entry.get("id", "")).lower() == wanted:
+            wire = _wire_api_from_supported_endpoints(entry.get("supported_endpoints"))
+            if wire is not None:
+                return wire
+            break
     return "responses" if model_prefers_responses_api(model) else "completions"
 
 
 def provider_key_source(provider_type: str) -> str:
     """Return the preferred provider key variable for the selected provider type."""
     return "ANTHROPIC_API_KEY" if provider_type == "anthropic" else "OPENAI_API_KEY"
+
+
+COPILOT_NATIVE_API_URL_ENV = "COPILOT_API_URL"
+
+# Any survivor keeps Copilot in its single-model BYOK lane, defeating native
+# model routing while making the launch look superficially successful.
+COPILOT_BYOK_ENV_VARS: tuple[str, ...] = (
+    "COPILOT_PROVIDER_BASE_URL",
+    "COPILOT_PROVIDER_TYPE",
+    "COPILOT_PROVIDER_API_KEY",
+    "COPILOT_PROVIDER_BEARER_TOKEN",
+    "COPILOT_PROVIDER_WIRE_API",
+    "COPILOT_PROVIDER_TRANSPORT",
+    "COPILOT_PROVIDER_AZURE_API_VERSION",
+    "COPILOT_PROVIDER_MODEL_ID",
+    "COPILOT_PROVIDER_WIRE_MODEL",
+    "COPILOT_PROVIDER_MODEL_LIMITS_ID",
+    "COPILOT_PROVIDER_MAX_PROMPT_TOKENS",
+    "COPILOT_PROVIDER_MAX_OUTPUT_TOKENS",
+    "COPILOT_PROVIDER_HEADERS",
+)
+
+
+def build_native_launch_env(
+    *,
+    port: int,
+    environ: Mapping[str, str] | None = None,
+    project: str | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    """Redirect Copilot's native API surface through Headroom, not BYOK."""
+    env = dict(environ if environ is not None else os.environ)
+    base_url = with_project_prefix(f"http://127.0.0.1:{port}", project)
+    env[COPILOT_NATIVE_API_URL_ENV] = base_url
+    for variable in COPILOT_BYOK_ENV_VARS:
+        env.pop(variable, None)
+    return env, [
+        f"{COPILOT_NATIVE_API_URL_ENV}={base_url}",
+        "COPILOT_AUTH_MODE=github-native",
+    ]
+
+
+def native_api_url_supported(*, environ: Mapping[str, str] | None = None) -> bool | None:
+    """Best-effort tri-state probe for the CLI's native API URL override."""
+    env = environ if environ is not None else os.environ
+    local = env.get("LOCALAPPDATA") or env.get("HOME") or os.path.expanduser("~")
+    roots = (
+        os.path.join(local, "copilot", "pkg"),
+        os.path.join(os.path.expanduser("~"), ".local", "share", "copilot", "pkg"),
+    )
+    found_bundle = False
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, _dirnames, filenames in os.walk(root):
+            # Since Copilot CLI 1.0.93 app.js is a loader and the env read lives in cli-main.js.
+            names = [n for n in ("app.js", "cli-main.js") if n in filenames]
+            if not names:
+                continue
+            found_bundle = True
+            for name in names:
+                try:
+                    with open(
+                        os.path.join(dirpath, name), encoding="utf-8", errors="replace"
+                    ) as bundle:
+                        while chunk := bundle.read(1 << 20):
+                            if COPILOT_NATIVE_API_URL_ENV in chunk:
+                                return True
+                except OSError:
+                    continue
+    return False if found_bundle else None
 
 
 def build_launch_env(

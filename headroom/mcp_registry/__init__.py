@@ -13,7 +13,8 @@ without changing the calling code.
 
 from __future__ import annotations
 
-from .base import MCPRegistrar, RegisterResult, RegisterStatus, ServerSpec
+from .antigravity import AntigravityRegistrar
+from .base import MCPRegistrar, MCPUnregisterError, RegisterResult, RegisterStatus, ServerSpec
 from .claude import ClaudeConfigMutationError, ClaudeRegistrar
 from .codex import CodexRegistrar
 from .display import any_succeeded, format_result, format_results
@@ -32,11 +33,13 @@ from .server_json import build_server_json, render_server_json
 __all__ = [
     "DEFAULT_PROXY_URL",
     "CLAUDE_SERENA_CONTEXT",
+    "AntigravityRegistrar",
     "ClaudeConfigMutationError",
     "ClaudeRegistrar",
     "CodexRegistrar",
     "GrokRegistrar",
     "MCPRegistrar",
+    "MCPUnregisterError",
     "OpencodeRegistrar",
     "RegisterResult",
     "RegisterStatus",

@@ -376,6 +376,27 @@ def test_dedup_folds_user_string_read_observation():
     assert out[1]["content"] == span
 
 
+def test_dedup_never_rewrites_nested_cache_control_tool_result():
+    # Anthropic list-form tool_result whose text sub-block carries the client's
+    # cache_control marker: the block may already be cached under that key, so
+    # it is a reference target only. Control: the same block unmarked folds.
+    span = _readspan()
+
+    def tr(tid, text, marked):
+        sub = {"type": "text", "text": text}
+        if marked:
+            sub["cache_control"] = {"type": "ephemeral"}
+        block = {"type": "tool_result", "tool_use_id": tid, "content": [sub]}
+        return {"role": "user", "content": [block]}
+
+    for marked in (False, True):
+        msgs = [tr("t1", f"a\n{span}", False), tr("t2", f"b\n{span}", marked)]
+        later = _dedup_only(msgs)[1]["content"][0]["content"][0]
+        assert ("[↑" in later["text"]) is not marked
+        if marked:
+            assert later == msgs[1]["content"][0]["content"][0]
+
+
 def test_dedup_does_not_fold_plain_user_prose():
     # A duplicated ORDINARY user message (no preceding read command) must stay
     # verbatim — user intent is never folded.
@@ -472,3 +493,93 @@ def test_apply_recoverable_default_and_true_still_fold():
 
     true_out = _apply_with_recoverable(msgs, recoverable=True)
     assert "[↑" in true_out[2]["content"]  # explicit recoverable -> folds
+
+
+def _five_numbered(digits):
+    return "\n".join("1" * digits + f":alpha line {i} of the file contents" for i in range(5))
+
+
+def test_long_digit_run_does_not_disable_dedup():
+    # int() raises ValueError on 4,301+ digits; that must not skip dedup.
+    for digits in (10, 4300, 4301):
+        t = _five_numbered(digits)
+        out, stats = dedup_blocks([_blk(t, 1), _blk(t, 2)])
+        assert stats["spans_folded"] == 1, digits
+        assert out[1].text != t
+
+
+def test_fold_never_longer_than_span():
+    # A 40-char 3-line span would fold into a 43-char pointer: leave it alone.
+    t = "a" * 21 + "\n" + "b" * 9 + "\n" + "c" * 8
+    assert len(t) == 40
+    out, stats = dedup_blocks([_blk(t, 1), _blk(t, 2)])
+    assert stats["spans_folded"] == 0
+    assert out[1].text == t
+    # Byte boundary: the pointer's "↑" is 3 UTF-8 bytes. A 44-char span has a
+    # 43-char pointer (shorter in characters) that is 45 bytes, so folding
+    # would grow the output; it must stay. A 46-byte span folds.
+    t44 = "a" * 25 + "\n" + "b" * 9 + "\n" + "c" * 8
+    assert len(t44) == 44
+    out, stats = dedup_blocks([_blk(t44, 1), _blk(t44, 2)])
+    assert stats["spans_folded"] == 0
+    assert out[1].text == t44
+    t46 = "a" * 27 + "\n" + "b" * 9 + "\n" + "c" * 8
+    out, stats = dedup_blocks([_blk(t46, 1), _blk(t46, 2)])
+    assert stats["spans_folded"] == 1
+    assert len(out[1].text.encode("utf-8")) < len(t46.encode("utf-8"))
+    # A long span still folds.
+    long_t = _code("", 5)
+    out, stats = dedup_blocks([_blk(long_t, 1), _blk(long_t, 2)])
+    assert stats["spans_folded"] == 1
+    assert len(out[1].text) < len(long_t)
+
+
+# --------------------------------------------------------------------------
+# Shell file reads under HEADROOM_PROTECT_READS (#5064): same rule as the
+# Responses path's read_protected_call_ids.
+# --------------------------------------------------------------------------
+def _bash_turn(tid, command, output):
+    return [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": command}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": tid,
+                    "content": [{"type": "text", "text": output}],
+                }
+            ],
+        },
+    ]
+
+
+def _second_bash_output(command, output):
+    msgs = _bash_turn("t1", command, output) + _bash_turn("t2", command, output)
+    return _apply_fresh(msgs)[3]["content"][0]["content"][0]["text"]
+
+
+_PY_SOURCE = "\n".join(
+    f"def handler_{i}(request):\n    return compute_overdraft(request, business_id={i})\n"
+    for i in range(8)
+)
+
+
+def test_protected_shell_read_is_not_folded(monkeypatch):
+    monkeypatch.setenv("HEADROOM_PROTECT_READS", "1")
+    assert _second_bash_output("cat merge.py", _PY_SOURCE) == _PY_SOURCE
+
+
+def test_shell_read_folds_without_read_protection(monkeypatch):
+    monkeypatch.delenv("HEADROOM_PROTECT_READS", raising=False)
+    assert "[↑" in _second_bash_output("cat merge.py", _PY_SOURCE)
+
+
+def test_non_read_shell_output_folds_under_read_protection(monkeypatch):
+    monkeypatch.setenv("HEADROOM_PROTECT_READS", "1")
+    assert "[↑" in _second_bash_output("pytest -q tests/test_merge.py", _PY_SOURCE)

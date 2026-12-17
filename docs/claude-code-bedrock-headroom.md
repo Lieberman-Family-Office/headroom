@@ -54,6 +54,16 @@ entirely and the proxy never receives a byte. Use the Anthropic-mode path below.
     "Resource": ["arn:aws:bedrock:<region>:<account>:application-inference-profile/<id>"]
   }
   ```
+  Also grant `bedrock:CountTokens`. Headroom answers Claude Code's
+  `/v1/messages/count_tokens` calls with it, on the base foundation model
+  (`arn:aws:bedrock:<region>::foundation-model/anthropic.*`) because CountTokens
+  does not accept system inference-profile IDs (`us.`, `global.`). Without the
+  permission, token counts return 403. Token counting for a model you map to an
+  application inference profile ARN (`HEADROOM_BEDROCK_MODEL_MAP`) is untested:
+  Headroom passes that ARN to CountTokens unchanged, and if Bedrock rejects it the
+  client gets an Anthropic-format error (400 or 403) rather than a count. Messages to that profile are unaffected. Grant
+  `bedrock:ListInferenceProfiles` too (resource `*`): model discovery
+  (`GET /v1/models`) uses it to list the profiles your region offers.
 
 ## Terminal 1 — start the Headroom proxy (Bedrock backend)
 
@@ -111,6 +121,12 @@ Or via `~/.claude/settings.json`:
 
 Claude Code now talks plain Anthropic `/v1/messages` to Headroom; Headroom compresses
 and forwards to Bedrock via LiteLLM, then translates the answer back.
+
+This translating route is not currently compatible with Claude Code's server-side
+auto-mode classifier protocol. Ordinary model traffic remains fail-open, but
+classifier-bearing turns may use Claude Code's billable client-side fallback.
+Use native Anthropic transport for server-side auto mode, or set
+`CLAUDE_CODE_AUTO_MODE_SERVER=0` when the fallback is intentional.
 
 ## Application inference profiles (account-specific ARNs)
 

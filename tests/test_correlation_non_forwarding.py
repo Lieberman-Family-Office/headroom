@@ -88,7 +88,7 @@ def test_distinct_correlations_keep_distinct_internal_request_ids(monkeypatch) -
         monkeypatch.setattr(
             proxy,
             "_run_compression_in_executor",
-            AsyncMock(side_effect=[_result(BODY["messages"]), _result(BODY["messages"])]),
+            AsyncMock(side_effect=lambda fn, **kwargs: fn()),
         )
         record_outcome = AsyncMock()
         monkeypatch.setattr(proxy, "_record_request_outcome", record_outcome)
@@ -110,7 +110,10 @@ def test_distinct_correlations_keep_distinct_internal_request_ids(monkeypatch) -
 def test_absent_correlation_keeps_boundary_and_response_compatible(monkeypatch) -> None:
     with _client() as client:
         proxy = client.app.state.proxy
-        transform = AsyncMock(return_value=_result(BODY["messages"]))
+        result = _result(BODY["messages"])
+        transform = AsyncMock(
+            return_value=(result, result.messages, result.tokens_before, result.tokens_after, None)
+        )
         record_outcome = AsyncMock()
         monkeypatch.setattr(proxy, "_run_compression_in_executor", transform)
         monkeypatch.setattr(proxy, "_record_request_outcome", record_outcome)

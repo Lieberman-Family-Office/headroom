@@ -206,6 +206,108 @@ describe("SharedContext eviction", () => {
     expect(ctx.keys()).toEqual(["second", "third"]);
     expect(ctx.get("first")).toBeNull();
   });
+
+  it("updating an existing key at capacity keeps the other entries", async () => {
+    mockFetch.mockResolvedValue(mockCompressResponse("data"));
+
+    const ctx = new SharedContext({
+      baseUrl: "http://test:8787",
+      maxEntries: 2,
+    });
+    await ctx.put("a", "data");
+    await ctx.put("b", "data");
+    await ctx.put("b", "data"); // update: the map does not grow
+
+    expect(ctx.keys()).toEqual(["a", "b"]);
+    expect(ctx.get("a")).not.toBeNull();
+  });
+
+  it("evicts the least recently written entry, not the first inserted", async () => {
+    mockFetch.mockResolvedValue(mockCompressResponse("data"));
+
+    const ctx = new SharedContext({
+      baseUrl: "http://test:8787",
+      maxEntries: 2,
+    });
+    const now = vi.spyOn(Date, "now");
+    now.mockReturnValue(1_000_000);
+    await ctx.put("a", "data");
+    now.mockReturnValue(1_000_100);
+    await ctx.put("b", "data");
+    now.mockReturnValue(1_000_200);
+    await ctx.put("a", "data"); // newest write, still first in Map order
+    now.mockReturnValue(1_000_300);
+    await ctx.put("c", "data"); // should evict "b"
+    const keys = ctx.keys();
+    now.mockRestore();
+
+    expect(keys).toEqual(["a", "c"]);
+  });
+
+  it("breaks a same-millisecond tie by write order, not Map position", async () => {
+    mockFetch.mockResolvedValue(mockCompressResponse("data"));
+
+    const ctx = new SharedContext({
+      baseUrl: "http://test:8787",
+      maxEntries: 2,
+    });
+    const now = vi.spyOn(Date, "now");
+    now.mockReturnValue(1_000_000);
+    await ctx.put("a", "data");
+    now.mockReturnValue(1_000_100);
+    await ctx.put("b", "data");
+    // The rewrite of "a" lands in the millisecond of "b"'s write, and Map.set
+    // keeps "a" in first position: the tie must not read as "a is older".
+    await ctx.put("a", "data");
+    now.mockReturnValue(1_000_200);
+    await ctx.put("c", "data"); // should evict "b"
+    const keys = ctx.keys();
+    now.mockRestore();
+
+    expect(keys).toEqual(["a", "c"]);
+  });
+
+  it("holds the bound when puts run concurrently", async () => {
+    mockFetch.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return mockCompressResponse("data");
+    });
+
+    const ctx = new SharedContext({
+      baseUrl: "http://test:8787",
+      maxEntries: 2,
+    });
+    await Promise.all(
+      ["k1", "k2", "k3", "k4", "k5"].map((key) => ctx.put(key, "data")),
+    );
+
+    expect(ctx.stats().entries).toBeLessThanOrEqual(2);
+    expect(ctx.keys().length).toBeLessThanOrEqual(2);
+  });
+});
+
+describe("SharedContext maxEntries validation", () => {
+  it.each([0, -1, Number.NaN])("rejects maxEntries %s", (maxEntries) => {
+    expect(
+      () => new SharedContext({ baseUrl: "http://test:8787", maxEntries }),
+    ).toThrow(RangeError);
+  });
+
+  it("accepts maxEntries 1", async () => {
+    mockFetch.mockResolvedValue(mockCompressResponse("data"));
+    const ctx = new SharedContext({ baseUrl: "http://test:8787", maxEntries: 1 });
+    await ctx.put("a", "data");
+    await ctx.put("b", "data");
+    expect(ctx.keys()).toEqual(["b"]);
+  });
+
+  it("evictIfFull returns on an empty map even if the bound is 0", () => {
+    const ctx = new SharedContext({ baseUrl: "http://test:8787" });
+    // Bypass the constructor check to prove the loop itself terminates.
+    (ctx as unknown as { maxEntries: number }).maxEntries = 0;
+    (ctx as unknown as { evictIfFull(): void }).evictIfFull();
+    expect(ctx.keys()).toEqual([]);
+  });
 });
 
 describe("SharedContext clear", () => {

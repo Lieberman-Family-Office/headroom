@@ -27,7 +27,7 @@ repos:
         # unconditionally, so installing hooks is not required for enforcement.
         args: [--assume-in-merge]
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.3
+    rev: v0.17.4
     hooks:
       - id: ruff
         args: [--fix]
@@ -35,10 +35,15 @@ repos:
       - id: ruff-format
         exclude: ^experiments/
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.14.1
+    rev: v1.20.2
     hooks:
       - id: mypy
         args: [--ignore-missing-imports]
         exclude: ^experiments/
         pass_filenames: false
         entry: mypy headroom
+        # The hook runs in its own virtualenv. Without httpx there,
+        # --ignore-missing-imports types it as Any and mypy reports
+        # no-any-return where CI (which has httpx installed) does not.
+        # Pinned to the uv.lock version.
+        additional_dependencies: [httpx==0.28.1]

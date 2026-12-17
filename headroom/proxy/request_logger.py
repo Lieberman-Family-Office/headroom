@@ -25,7 +25,8 @@ import json
 import logging
 import sys
 from collections import deque
-from dataclasses import asdict
+from copy import deepcopy
+from dataclasses import asdict, fields
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any
@@ -33,6 +34,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ..memory.tracker import ComponentStats
 
+from headroom import fileperms
 from headroom.proxy import request_log_redaction_policy
 from headroom.proxy.models import RequestLog
 
@@ -82,6 +84,10 @@ def redact_image_base64(payload: Any) -> Any:
     return result.value
 
 
+# Payload fields `get_recent` never returns and therefore must never walk.
+_HEAVY_FIELDS = frozenset({"request_messages", "compressed_messages", "response_content"})
+
+
 class RequestLogger:
     """Log requests to JSONL file.
 
@@ -91,6 +97,14 @@ class RequestLogger:
     """
 
     MAX_LOG_ENTRIES = 10_000
+    # How many of the newest entries keep their message payloads
+    # (``request_messages`` / ``compressed_messages`` / ``response_content``).
+    # ``/transformations/feed`` serves at most this many, and nothing else
+    # reads the payloads back, so keeping them on all MAX_LOG_ENTRIES retained
+    # two parsed copies of every conversation for the life of the process:
+    # a long agentic session grew one proxy to 100 GB RSS. Light fields stay
+    # on every entry for ``get_recent`` / ``/stats``.
+    MESSAGE_WINDOW = 100
 
     def __init__(self, log_file: str | None = None, log_full_messages: bool = False):
         self.log_file = Path(log_file) if log_file else None
@@ -109,38 +123,6 @@ class RequestLogger:
                     e,
                 )
                 self.log_file = None
-
-    def _ordinary_log_dict(self, entry: RequestLog) -> dict[str, Any]:
-        log_dict = {
-            "request_id": entry.request_id,
-            "timestamp": entry.timestamp,
-            "provider": entry.provider,
-            "model": entry.model,
-            "input_tokens_original": entry.input_tokens_original,
-            "input_tokens_optimized": entry.input_tokens_optimized,
-            "output_tokens": entry.output_tokens,
-            "tokens_saved": entry.tokens_saved,
-            "savings_percent": entry.savings_percent,
-            "optimization_latency_ms": entry.optimization_latency_ms,
-            "total_latency_ms": entry.total_latency_ms,
-            "tags": entry.tags,
-            "cache_hit": entry.cache_hit,
-            "transforms_applied": entry.transforms_applied,
-            "savings_breakdown": entry.savings_breakdown,
-            "cache_read_tokens": entry.cache_read_tokens,
-            "cache_write_tokens": entry.cache_write_tokens,
-            "uncached_input_tokens": entry.uncached_input_tokens,
-            "waste_signals": entry.waste_signals,
-            "error": entry.error,
-            "turn_id": entry.turn_id,
-        }
-        if self.log_full_messages:
-            log_dict.update(
-                request_messages=entry.request_messages,
-                compressed_messages=entry.compressed_messages,
-                response_content=entry.response_content,
-            )
-        return log_dict
 
     def log(self, entry: RequestLog):
         """Log a request. Oldest entries are automatically removed when limit reached.
@@ -164,66 +146,77 @@ class RequestLogger:
 
         with self._lock:
             self._logs.append(entry)
+            # Drop the payloads of the entry that just left the message window.
+            if len(self._logs) > self.MESSAGE_WINDOW:
+                aged = self._logs[-self.MESSAGE_WINDOW - 1]
+                aged.request_messages = None
+                aged.compressed_messages = None
+                aged.response_content = None
 
         if self.log_file:
             try:
-                with open(self.log_file, "a") as f:
-                    f.write(json.dumps(self._ordinary_log_dict(entry)) + "\n")
+                # Owner-only: with ``log_full_messages`` this file holds whole
+                # request and response bodies, and it is the caller's chosen
+                # path rather than one under ~/.headroom, so it must not be
+                # created at the umask. Symlinked paths fail the open and land
+                # in the graceful-degradation branch below.
+                with fileperms.open_owner_only(self.log_file, "a") as f:
+                    log_dict = asdict(entry)
+                    log_dict.pop("correlation_id", None)
+                    if not self.log_full_messages:
+                        log_dict.pop("request_messages", None)
+                        log_dict.pop("compressed_messages", None)
+                        log_dict.pop("response_content", None)
+                    f.write(json.dumps(log_dict) + "\n")
             except OSError:
                 pass  # Graceful degradation: memory-only logging continues
 
     def get_recent(self, n: int = 100) -> list[dict]:
         """Get recent log entries (without request/compressed messages and response_content)."""
-        with self._lock:
-            entries = list(self._logs)[-n:]
-        return [
-            {
-                k: v
-                for k, v in asdict(e).items()
-                if k
-                not in (
-                    "correlation_id",
-                    "request_messages",
-                    "compressed_messages",
-                    "response_content",
-                )
-            }
-            for e in entries
-        ]
+        return self._recent_rows(n, include_correlation=False)
 
     def get_recent_for_stats(self, n: int = 100) -> list[dict[str, Any]]:
-        """Return one atomic snapshot with correlation joined by request id."""
+        return self._recent_rows(n, include_correlation=True)
+
+    def _recent_rows(self, n: int, *, include_correlation: bool) -> list[dict[str, Any]]:
+        if n <= 0:
+            return []
         with self._lock:
             entries = list(self._logs)[-n:]
-        rows = [
-            {
-                key: value
-                for key, value in asdict(entry).items()
-                if key
-                not in (
-                    "correlation_id",
-                    "request_messages",
-                    "compressed_messages",
-                    "response_content",
-                )
+        # Not asdict(): that deep-copies every field BEFORE the heavy ones are
+        # dropped, so each entry cost a full walk of its request_messages and
+        # compressed_messages (~3.4 ms for a 400 KB Claude Code transcript).
+        # /stats calls this with n=10_000 synchronously on the event loop, so
+        # a full deque made every /stats build take ~30 s and a dashboard
+        # polling it starved /v1/messages. The retained fields are still
+        # deep-copied, so callers cannot reach nested containers (tags,
+        # savings_breakdown) that the in-memory log owns.
+        rows = []
+        for entry in entries:
+            row = {
+                f.name: deepcopy(getattr(entry, f.name))
+                for f in fields(entry)
+                if f.name not in _HEAVY_FIELDS and f.name != "correlation_id"
             }
-            for entry in entries
-        ]
-        correlations = {entry.request_id: entry.correlation_id for entry in entries}
-        return [
-            {
-                **row,
-                **(
-                    {"correlation_id": correlations[row["request_id"]]}
-                    if correlations.get(row["request_id"]) is not None
-                    else {}
-                ),
-            }
-            for row in rows
-        ]
+            if include_correlation and entry.correlation_id is not None:
+                row["correlation_id"] = entry.correlation_id
+            rows.append(row)
+        return rows
 
-    def get_recent_with_messages(self, n: int = 20) -> list[dict]:
-        """Get recent log entries including full request/response messages."""
+    def get_recent_with_messages(self, n: int = 20, include_messages: bool = True) -> list[dict]:
+        """Get recent log entries including full request/response messages.
+
+        ``include_messages=False`` returns the same entries without
+        ``request_messages`` / ``compressed_messages`` / ``response_content``,
+        and without walking them: ``asdict`` deep-copies every field, so a
+        caller that only reads the per-request numbers otherwise pays for a
+        full copy of each transcript (~160 KB per Claude Code turn, ~44 MB per
+        ``limit=100`` feed pull) on the event loop.
+        """
+        if not include_messages:
+            return self.get_recent(n)
+        if n <= 0:
+            return []
         with self._lock:
             entries = list(self._logs)[-n:]
         return [asdict(e) for e in entries]

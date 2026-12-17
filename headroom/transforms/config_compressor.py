@@ -53,7 +53,25 @@ _COMMENT_RES = {
 # Content where whole-line elision is unsafe: a '#' line inside a YAML block
 # scalar or a TOML multi-line string is data, not a comment. Detection is
 # deliberately over-broad — when in doubt, Tier 2 stays off.
-_YAML_BLOCK_SCALAR_RE = re.compile(r":\s*[|>][+-]?\d*\s*$", re.MULTILINE)
+# Block scalars can be sequence items as well as mapping values; indentation
+# and chomping indicators may appear in either order, and a header can carry
+# a trailing comment. Conservatively skip elision for every such header.
+_YAML_BLOCK_SCALAR_RE = re.compile(
+    r"(?:^|[ \t:])[|>][1-9+-]*[ \t]*(?:#[^\r\n]*)?\r?$", re.MULTILINE
+)
+# A quoted scalar that stays open at the end of its line: its continuation
+# lines are string data even when they start with '#'. A quoted scalar can
+# only begin at the start of a line or right after whitespace or one of the
+# indicators `[ { , : ?` (flow style allows `"k" :"v"` and `?"k"` with no
+# space), so every quote in such a position is tried as an opener on its own.
+# Quotes are never paired left to right: an apostrophe earlier on the line
+# cannot consume a real opener and hide it. A closing quote that itself
+# follows one of those characters (`", "`, `"Note:"`) reads as a possible
+# opener: a false "unsafe" that only costs the elision.
+_YAML_OPEN_QUOTE_RE = re.compile(
+    r"""(?:^|[\s\[{,:?])(?:"(?:[^"\\\n]|\\.)*\\?|'(?:[^'\n]|'')*)$""",
+    re.MULTILINE,
+)
 _TOML_MULTILINE_RE = re.compile(r'"""|\'\'\'')
 
 
@@ -238,7 +256,12 @@ class ConfigCompressor:
     def _elision_safe(content: str, flavor: str) -> bool:
         """False when a '#' line could be data (block scalars, multi-line strings)."""
         if flavor == "yaml":
-            return not _YAML_BLOCK_SCALAR_RE.search(content)
+            if _YAML_BLOCK_SCALAR_RE.search(content):
+                return False
+            # Real comment lines cannot open a scalar, and their prose is full
+            # of stray quotes, so look for open quotes on the other lines only.
+            uncommented, _ = ConfigCompressor._strip_comment_lines(content, flavor)
+            return not _YAML_OPEN_QUOTE_RE.search(uncommented)
         if flavor == "toml":
             return not _TOML_MULTILINE_RE.search(content)
         return True

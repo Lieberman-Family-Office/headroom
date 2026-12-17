@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
 from urllib.parse import urlparse
@@ -19,6 +20,27 @@ TOOL_SEARCH_FOUNDRY_DEFAULT = "false"
 REMOTE_CONTROL_BASE_URL_ENV = "ANTHROPIC_BASE_URL"
 REMOTE_CONTROL_FEATURE = "Remote Control"
 CLAUDE_AUTH_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+
+# Claude Code requests the 1M context tier when its client-owned model setting
+# carries this suffix. Keep the selector in the Claude provider runtime so the
+# standalone wrapper and the VS Code settings path use identical fallback and
+# idempotence rules.
+CONTEXT_1M_SUFFIX = "[1m]"
+HEADROOM_1M_MODEL_ENV = "HEADROOM_1M_MODEL"
+DEFAULT_1M_MODEL = "claude-opus-5"
+
+
+def resolve_1m_model(current: str | None) -> str:
+    """Return the selected model with exactly one Claude 1M suffix.
+
+    An explicit model wins over the configurable fallback. Blank values use
+    ``HEADROOM_1M_MODEL`` and then the built-in default. Existing suffixes are
+    preserved so repeated setup is idempotent.
+    """
+    fallback = (os.environ.get(HEADROOM_1M_MODEL_ENV) or "").strip() or DEFAULT_1M_MODEL
+    base = (current or "").strip() or fallback
+    return base if base.endswith(CONTEXT_1M_SUFFIX) else f"{base}{CONTEXT_1M_SUFFIX}"
+
 
 # GH #1779: Claude Code v2.1.196 added a client-side eligibility check that
 # DISABLES first-party Remote Control (`/remote-control` / `/rc`, which mirrors a
@@ -137,6 +159,24 @@ def remote_control_gate_message(source: str, *, version: tuple[int, int, int] | 
     )
 
 
+def remote_control_gate_short_message(*, version: tuple[int, int, int] | None = None) -> str:
+    """One-line Remote Control notice for the default ``wrap claude`` banner (#3426).
+
+    Same accuracy rule as :func:`remote_control_gate_message` (issue #1779):
+    with a known gated version state the disable as fact; with an unknown
+    version name the threshold rather than assert the user's build.
+    """
+    scope = (
+        ""
+        if version is not None and version >= REMOTE_CONTROL_GATED_MIN_VERSION
+        else f" on Claude Code {_version_str(REMOTE_CONTROL_GATED_MIN_VERSION)}+"
+    )
+    return (
+        f"{REMOTE_CONTROL_FEATURE} (/rc) is disabled{scope} while routed through "
+        "Headroom — run `claude` directly (no wrap) for sessions that need it."
+    )
+
+
 def is_custom_anthropic_base_url(value: str | None) -> bool:
     """Return whether ANTHROPIC_BASE_URL is custom from Claude's Remote Control gate view.
 
@@ -187,6 +227,74 @@ def remote_control_applies_to_auth(environ: Mapping[str, object]) -> bool:
     )
 
 
+# GH #4951: Claude Code's Code Mode (experimental) is opt-in through
+# CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 and is not offered through a gateway or
+# proxy, so a session routed through Headroom starts without it ("Code Mode
+# (experimental) isn't available: it isn't offered yet through a gateway or
+# proxy"). The check is in the client and Headroom cannot lift it; the fix is
+# an accurate notice for users who turned Code Mode on. Claude Code reads the
+# opt-in from the shell or user settings, ignores the variable in project
+# settings files, and lets a "0" (in either of those or in managed settings)
+# keep Code Mode off.
+CODE_MODE_ENV = "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"
+CODE_MODE_FEATURE = "Code Mode (experimental)"
+CODE_MODE_MIN_VERSION = (2, 1, 323)
+
+
+def code_mode_requested(
+    *,
+    shell: Mapping[str, object],
+    user_settings: Mapping[str, object],
+    managed_settings: Mapping[str, object],
+) -> bool:
+    """Return whether the user turned Claude Code's Code Mode on.
+
+    ``"1"`` in the shell or the user settings ``env`` turns it on; ``"0"`` in
+    any of the three keeps it off. Project settings are not taken: Claude Code
+    ignores this variable there.
+    """
+    values = [
+        str(env.get(CODE_MODE_ENV) or "").strip()
+        for env in (shell, user_settings, managed_settings)
+    ]
+    if "0" in values:
+        return False
+    return "1" in values[:2]
+
+
+def code_mode_gate_short_message(*, version: tuple[int, int, int] | None = None) -> str:
+    """One-line notice for a routed ``wrap claude`` launch with Code Mode on (#4951)."""
+    if version is not None and version < CODE_MODE_MIN_VERSION:
+        return (
+            f"{CODE_MODE_FEATURE} needs Claude Code "
+            f"{_version_str(CODE_MODE_MIN_VERSION)}+, and it is not offered through "
+            "a gateway or proxy; it is off in this session."
+        )
+    return (
+        f"{CODE_MODE_FEATURE} is off in this session: Claude Code does not offer it "
+        "through a gateway or proxy such as Headroom. Run `claude` without wrap for "
+        "Code Mode sessions; Headroom's MCP tools work there without the proxy."
+    )
+
+
+def claude_effective_env(
+    *layers: tuple[str, Mapping[str, object]],
+) -> dict[str, tuple[str, str]]:
+    """``{key: (value, source)}`` after overlaying ``layers``, lowest precedence first.
+
+    An empty value clears an inherited one, as in Claude Code's own overlay.
+    """
+    effective: dict[str, tuple[str, str]] = {}
+    for source, values in layers:
+        for key, raw in values.items():
+            value = str(raw or "").strip()
+            if value:
+                effective[key] = (value, source)
+            else:
+                effective.pop(key, None)
+    return effective
+
+
 def claude_auth_conflict_sources(
     *layers: tuple[str, Mapping[str, object]],
 ) -> dict[str, str] | None:
@@ -196,21 +304,9 @@ def claude_auth_conflict_sources(
     inherited value, matching environment overlay semantics. Credential values
     are deliberately never returned so callers cannot leak them in diagnostics.
     """
-    effective: dict[str, str] = {}
-    sources: dict[str, str] = {}
-    for source, values in layers:
-        for key in CLAUDE_AUTH_KEYS:
-            if key not in values:
-                continue
-            value = str(values.get(key) or "").strip()
-            if value:
-                effective[key] = value
-                sources[key] = source
-            else:
-                effective.pop(key, None)
-                sources.pop(key, None)
+    effective = claude_effective_env(*layers)
     if all(key in effective for key in CLAUDE_AUTH_KEYS):
-        return {key: sources[key] for key in CLAUDE_AUTH_KEYS}
+        return {key: effective[key][1] for key in CLAUDE_AUTH_KEYS}
     return None
 
 

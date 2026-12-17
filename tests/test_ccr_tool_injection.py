@@ -1,6 +1,7 @@
 """Tests for CCR tool injection and MCP integration."""
 
 import json
+import time
 
 from headroom.ccr import (
     CCR_TOOL_NAME,
@@ -88,6 +89,32 @@ class TestCCRToolInjector:
                 "content": (
                     "[Read content stale: app.py was modified after this read — "
                     f"re-read the file for current content. Retrieve original: hash={ccr_hash}]"
+                ),
+            },
+        ]
+
+        injector = CCRToolInjector()
+        hashes = injector.scan_for_markers(messages)
+
+        assert ccr_hash in hashes
+        assert injector.has_compressed_content
+
+    def test_scan_detects_code_compressor_marker(self):
+        """CodeCompressor emits `[N tokens compressed. ... Retrieve more:
+        hash=xxx. Expires in Nm.]` — it says 'tokens compressed' (not
+        'compressed to M') and puts '. Expires in Nm.' between the hash and the
+        closing ']'. The bracket patterns anchor the hash on a trailing ']', so
+        they all miss it and the retrieve tool is never offered for
+        code-compressed content — the same silent-data-loss failure as #1006.
+        The 'Retrieve more: hash=' phrase must be detected directly."""
+        ccr_hash = "abc123def456abc123def456"  # 24 hex chars (SHA-256[:24])
+        messages = [
+            {
+                "role": "tool",
+                "content": (
+                    "def process(items):\n    ...\n"
+                    "# [128 tokens compressed. 3 function bodies elided. "
+                    f"Retrieve more: hash={ccr_hash}. Expires in 30m.]"
                 ),
             },
         ]
@@ -795,3 +822,32 @@ class TestVerifyOwnership:
         result = injector.verify_ownership()
 
         assert result == []
+
+
+class TestGenericMarkerPatternIsLinear:
+    """The generic `[.. compressed .. hash=..]` fallback was cubic on a line of
+    repeated "[compressed " with no hash: 2,400 chars ~0.4 s, 12,000 chars ~50 s,
+    run synchronously on every request's message text. Bounds below are
+    generous (fixed code is ~1 ms, >1000x under them)."""
+
+    def test_repeated_open_bracket_compressed_is_fast(self):
+        injector = CCRToolInjector()
+        for attack in ("[compressed " * 1000, "[" + "compressed " * 1100, "[x compressed " * 1000):
+            messages = [{"role": "user", "content": [{"type": "tool_result", "content": attack}]}]
+            start = time.perf_counter()
+            assert injector.scan_for_markers(messages) == []
+            assert time.perf_counter() - start < 2.0
+
+    def test_generic_marker_still_detected_after_long_prefix(self):
+        h = "0123456789abcdef01234567"
+        injector = CCRToolInjector()
+        text = "x" * 6000 + f"\n[Content COMPRESSED by custom tool, ref hash={h}]"
+        assert injector.scan_for_markers([{"role": "tool", "content": text}]) == [h]
+
+    def test_diff_compressor_marker_is_detected(self):
+        """The diff compressor's retrieval marker reaches only the generic fallback."""
+        h = "0123456789abcdef01234567"
+        diff = "diff --git a/x.py b/x.py\n@@ -1,3 +1,3 @@\n-a\n+b\n"
+        text = f"{diff}[412 lines compressed to 37. Retrieve full diff: hash={h}]"
+        messages = [{"role": "user", "content": [{"type": "tool_result", "content": text}]}]
+        assert CCRToolInjector().scan_for_markers(messages) == [h]

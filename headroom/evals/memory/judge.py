@@ -17,6 +17,13 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 
+from headroom.evals.anthropic_compat import (
+    anthropic_response_text,
+    anthropic_thinking_kwargs,
+    litellm_model_kwargs,
+)
+from headroom.offline import guard_egress, pin_litellm_cost_map_local
+
 logger = logging.getLogger(__name__)
 
 # Prompt template for LLM judge
@@ -73,6 +80,7 @@ def create_openai_judge(
             "OpenAI package required for LLM judge. Install with: pip install openai"
         ) from e
 
+    guard_egress("OpenAI API for the memory eval LLM judge", "api.openai.com")
     client = OpenAI(api_key=api_key) if api_key else OpenAI()
 
     def judge(question: str, ground_truth: str, prediction: str) -> tuple[float, str]:
@@ -96,13 +104,13 @@ def create_openai_judge(
 
 
 def create_anthropic_judge(
-    model: str = "claude-sonnet-4-20250514",
+    model: str = "claude-sonnet-5-5",
     api_key: str | None = None,
 ) -> Callable[[str, str, str], tuple[float, str]]:
     """Create an LLM judge using Anthropic's API.
 
     Args:
-        model: Anthropic model to use (default: claude-sonnet-4-20250514).
+        model: Anthropic model to use (default: claude-sonnet-5-5).
         api_key: Anthropic API key (uses ANTHROPIC_API_KEY env var if not provided).
 
     Returns:
@@ -124,6 +132,7 @@ def create_anthropic_judge(
             "Anthropic package required for LLM judge. Install with: pip install anthropic"
         ) from e
 
+    guard_egress("Anthropic API for the memory eval LLM judge", "api.anthropic.com")
     client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
 
     def judge(question: str, ground_truth: str, prediction: str) -> tuple[float, str]:
@@ -137,11 +146,10 @@ def create_anthropic_judge(
             model=model,
             max_tokens=200,
             messages=[{"role": "user", "content": prompt}],
+            **anthropic_thinking_kwargs(model),
         )
 
-        text = ""
-        if response.content and hasattr(response.content[0], "text"):
-            text = response.content[0].text
+        text = anthropic_response_text(response)
         return _parse_judge_response(text)
 
     return judge
@@ -165,11 +173,14 @@ def create_litellm_judge(
         score, reasoning = judge_fn(question, ground_truth, prediction)
     """
     try:
+        pin_litellm_cost_map_local()
         import litellm
     except ImportError as e:
         raise ImportError(
             "LiteLLM package required for LLM judge. Install with: pip install litellm"
         ) from e
+
+    guard_egress(f"{model} API for the memory eval LLM judge")
 
     def judge(question: str, ground_truth: str, prediction: str) -> tuple[float, str]:
         prompt = JUDGE_PROMPT.format(
@@ -179,10 +190,9 @@ def create_litellm_judge(
         )
 
         response = litellm.completion(
-            model=model,
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.0,
             max_tokens=200,
+            **litellm_model_kwargs(model),
         )
 
         text = response.choices[0].message.content or ""
@@ -242,32 +252,6 @@ def _parse_judge_response(text: str) -> tuple[float, str]:
         reasoning = text.strip()
 
     return score, reasoning
-
-
-def create_batch_judge(
-    judge_fn: Callable[[str, str, str], tuple[float, str]],
-    max_concurrent: int = 5,
-) -> Callable[[list[tuple[str, str, str]]], list[tuple[float, str]]]:
-    """Create a batch judge function for parallel evaluation.
-
-    Args:
-        judge_fn: Single-item judge function.
-        max_concurrent: Maximum concurrent API calls.
-
-    Returns:
-        A function that takes a list of (question, ground_truth, prediction)
-        and returns a list of (score, reasoning).
-    """
-    from concurrent.futures import ThreadPoolExecutor
-
-    def batch_judge(
-        items: list[tuple[str, str, str]],
-    ) -> list[tuple[float, str]]:
-        with ThreadPoolExecutor(max_workers=max_concurrent) as executor:
-            futures = [executor.submit(judge_fn, q, gt, pred) for q, gt, pred in items]
-            return [f.result() for f in futures]
-
-    return batch_judge
 
 
 # Convenience function for simple scoring without LLM
